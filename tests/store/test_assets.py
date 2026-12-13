@@ -4,7 +4,15 @@ import pytest
 
 from immich_gphotos.clock import FakeClock
 from immich_gphotos.logging import Redactor
-from immich_gphotos.models import NOT_SELECTED_REASON, Asset, AssetState, ErrorClass, Outcome, Priority
+from immich_gphotos.models import (
+    NOT_SELECTED_REASON,
+    SOFT_INELIGIBLE_REASONS,
+    Asset,
+    AssetState,
+    ErrorClass,
+    Outcome,
+    Priority,
+)
 from immich_gphotos.store.assets import AssetRepo
 from immich_gphotos.store.db import connect
 from immich_gphotos.store.kv import CursorRepo, SettingRepo
@@ -441,3 +449,66 @@ def test_a_database_written_before_the_bandwidth_marker_existed_gains_the_column
     r.claim_next(limit=1)
     r.defer_for_bandwidth("a1", clock.now() + timedelta(hours=9))
     assert r.release_bandwidth_deferrals() == 1
+
+
+def _park(r, asset_id, reason, checksum=None):
+    r.upsert_pending(make_asset(asset_id, checksum or f"sum-{asset_id}"), Priority.BACKFILL)
+    r.claim_next(limit=1)
+    r.mark_ineligible(asset_id, reason)
+
+
+@pytest.mark.parametrize("reason", sorted(SOFT_INELIGIBLE_REASONS))
+def test_upsert_reopens_every_soft_reason(repo, reason):
+    r, _ = repo
+    _park(r, "a1", reason)
+    assert r.upsert_pending(make_asset("a1", "sum-a1"), Priority.WEBHOOK) is True
+    row = r.get("a1")
+    assert row.state == AssetState.PENDING and row.ineligible_reason is None
+
+
+def test_upsert_leaves_hard_reasons_terminal(repo):
+    r, _ = repo
+    _park(r, "a1", "trashed")
+    assert r.upsert_pending(make_asset("a1", "sum-a1"), Priority.WEBHOOK) is False
+    assert r.get("a1").ineligible_reason == "trashed"
+
+
+def test_reopen_selected_only_touches_soft_rows_in_the_given_ids(repo):
+    r, _ = repo
+    _park(r, "soft-in", NOT_SELECTED_REASON)
+    _park(r, "soft-out", NOT_SELECTED_REASON)
+    _park(r, "hard", "trashed")
+    r.upsert_pending(make_asset("synced", "sum-synced"), Priority.WEBHOOK)
+    r.claim_next(limit=1)
+    r.mark_synced("synced", "mk", Outcome.UPLOADED)
+
+    assert r.reopen_selected({"soft-in", "hard", "synced"}) == 1
+
+    assert r.get("soft-in").state == AssetState.PENDING
+    assert r.get("soft-out").state == AssetState.INELIGIBLE
+    assert r.get("hard").state == AssetState.INELIGIBLE
+    assert r.get("synced").state == AssetState.SYNCED
+
+
+def test_reopen_selected_handles_more_ids_than_sqlite_allows_in_one_statement(repo):
+    r, _ = repo
+    _park(r, "a1", NOT_SELECTED_REASON)
+    assert r.reopen_selected([f"x{i}" for i in range(5000)] + ["a1"]) == 1
+
+
+def test_reopen_soft_except_and_all(repo):
+    r, _ = repo
+    _park(r, "keep", "tag_excluded")
+    _park(r, "go", NOT_SELECTED_REASON)
+    assert r.reopen_soft_except(frozenset({"keep"})) == 1
+    assert r.get("keep").state == AssetState.INELIGIBLE
+    assert r.reopen_soft_ineligible() == 1
+    assert r.get("keep").state == AssetState.PENDING
+
+
+def test_counts_by_ineligible_reason(repo):
+    r, _ = repo
+    _park(r, "a", NOT_SELECTED_REASON)
+    _park(r, "b", NOT_SELECTED_REASON)
+    _park(r, "c", "tag_excluded")
+    assert r.counts_by_ineligible_reason() == {"not_selected": 2, "tag_excluded": 1}

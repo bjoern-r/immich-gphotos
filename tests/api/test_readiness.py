@@ -133,6 +133,30 @@ def test_every_check_reports_rather_than_propagates_when_its_store_raises(rig_se
     readiness = evaluate_readiness(rig_services)
 
     assert readiness.overall == "needs_setup"
-    assert len(readiness.checks) == 6
+    assert len(readiness.checks) == 7
     assert all(c.state == "attention" for c in readiness.checks)
     assert all("store is locked" in c.detail for c in readiness.checks)
+
+
+def test_tag_rules_without_tag_read_need_attention(configured_services):
+    from dataclasses import replace
+
+    from immich_gphotos.config import Filters
+
+    class Key:
+        def __init__(self, perms):
+            self.perms = perms
+
+        def key_permissions(self):
+            return self.perms
+
+    configured_services.settings = replace(
+        configured_services.settings, filters=Filters(excluded_tags=frozenset({"t"}))
+    )
+    configured_services.immich = Key({"asset.read"})
+    check = next(c for c in evaluate_readiness(configured_services).checks if c.id == "selection")
+    assert check.state == "attention" and "tag.read" in check.detail
+
+    configured_services.immich = Key({"tag.read"})
+    check = next(c for c in evaluate_readiness(configured_services).checks if c.id == "selection")
+    assert check.state == "ok"

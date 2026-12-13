@@ -265,3 +265,79 @@ def test_run_forever_survives_a_bad_iteration(rig, caplog):
 
     assert attempts["n"] == 3
     assert any(record.exc_info and "boom" in str(record.exc_info[1]) for record in caplog.records)
+
+
+def test_selection_sweep_reopens_assets_added_to_an_album_without_any_updated_at_change(tmp_path):
+    """Adding an asset to an album changes nothing in Immich's timestamps, so
+    only the per-reconcile sweep can notice. End to end with a real Runtime."""
+    from datetime import UTC, datetime
+
+    from immich_gphotos.config import Filters, RetryPolicy
+    from immich_gphotos.gphotos.fake import FakeGooglePhotosClient
+    from immich_gphotos.immich.fake import FakeImmichClient
+    from immich_gphotos.models import Asset, AssetState, Priority
+    from immich_gphotos.store.assets import AssetRepo
+    from immich_gphotos.sync.bytes import ByteResolver
+    from immich_gphotos.sync.runtime import Runtime
+    from immich_gphotos.sync.selection import SelectionResolver
+    from immich_gphotos.sync.worker import Worker
+
+    clock = FakeClock(datetime(2026, 9, 17, 12, tzinfo=UTC))
+    conn = connect(tmp_path / "t.db")
+    assets = AssetRepo(conn, clock)
+    events = EventRepo(conn, clock)
+    filters = Filters(album_allowlist=frozenset({"album-1"}))
+    settings = Settings(filters=filters, reconcile_interval=timedelta(minutes=15))
+    immich = FakeImmichClient(albums={"album-1": []})
+    resolver = SelectionResolver(immich, filters, clock)
+    worker = Worker(
+        assets,
+        FakeGooglePhotosClient(),
+        ByteResolver(immich, scratch=tmp_path / "s"),
+        filters,
+        RetryPolicy(jitter=0.0),
+        clock,
+    )
+    runtime = Runtime(assets, worker, settings, clock, events, resolver=resolver)
+    loop = BackgroundLoops(
+        runtime=runtime,
+        reconciler=Spy(),
+        backfill=StubBackfill(False),
+        album_mirror=Spy(),
+        deletion_sweeper=Spy(),
+        settings=settings,
+        clock=clock,
+        events=events,
+        assets=assets,
+        resolver=resolver,
+    )
+    asset = Asset(
+        "a1", "sum-a1", "a1.jpg", "IMAGE", 1, "2026-09-17T10:00:00Z", None, "timeline", False, False
+    )
+    assets.upsert_pending(asset, Priority.BACKFILL)
+
+    loop.iterate()
+    assert assets.get("a1").state == AssetState.INELIGIBLE
+    assert assets.get("a1").ineligible_reason == "not_selected"
+
+    immich.albums["album-1"].append("a1")  # no updatedAt change, no upsert
+    clock.advance(timedelta(minutes=16))  # next reconcile; also past the cache TTL
+    loop.iterate()  # sweep reopens it ...
+    loop.iterate()  # ... and the next tick syncs it
+
+    assert assets.get("a1").state == AssetState.SYNCED
+
+
+def test_a_failing_selection_sweep_is_recorded_and_does_not_stop_the_pass(rig):
+    clock, events = rig
+
+    class Boom:
+        has_rules = True
+
+        def resolve(self):
+            raise RuntimeError("immich down")
+
+    loop = loops(clock, events, Settings())
+    loop._resolver = Boom()
+    loop.iterate()
+    assert any("selection sweep failed" in e["message"] for e in events.recent(10))

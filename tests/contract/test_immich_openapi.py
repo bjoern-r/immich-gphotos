@@ -30,6 +30,7 @@ def spec() -> dict:
         ("/assets/{id}/original", "get"),
         ("/albums", "get"),
         ("/albums/{id}", "get"),
+        ("/tags", "get"),
         ("/workflows", "post"),
         ("/workflows/{id}/logs", "get"),
     ],
@@ -45,7 +46,7 @@ def test_metadata_search_fields(spec):
     # it, and upstream marked it deprecated as of Immich v3.2.0, so pinning
     # it would fail this suite the moment Immich drops a field we never
     # depended on in the first place.
-    for field in ("updatedAfter", "page", "size", "withExif", "withDeleted"):
+    for field in ("updatedAfter", "page", "size", "withExif", "withDeleted", "albumIds", "tagIds"):
         assert field in props
 
 

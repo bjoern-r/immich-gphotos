@@ -30,6 +30,8 @@
     </div>
   </fieldset>
 
+  {% include "_selection.html" %}
+
   <fieldset class="panel">
     <legend>All accounts</legend>
     <p class="field__hint">Applies to every account on this install, not just this one: the
@@ -57,6 +59,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const deletionsPill = document.getElementById("deletions-pill");
   const formError = document.getElementById("form-error");
   const deletionsError = document.getElementById("deletions-error");
+  const selection = igp.selection.mount(document.getElementById("selection"));
 
   // Must match immich_gphotos.api.routes.DELETIONS_ENABLE_PHRASE exactly --
   // the server rejects anything else when turning deletions on.
@@ -92,6 +95,8 @@ document.addEventListener("DOMContentLoaded", () => {
       form.worker_threads.value = s.worker_threads;
       form.bandwidth_bytes_per_second.value = s.bandwidth_bytes_per_second ?? "";
       updateDeletionsPill();
+      // Not awaited: the pickers fill in after the rest of the form is usable.
+      selection.load(s.filters, s);
     } catch (err) {
       formError.textContent = "Could not load settings. Reload this page to try again.";
       formError.hidden = false;
@@ -128,6 +133,7 @@ document.addEventListener("DOMContentLoaded", () => {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     clearErrors();
+    if (selection.validate()) return;
     submitButton.disabled = true;
     submitButton.classList.add("is-busy");
     try {
@@ -139,6 +145,7 @@ document.addEventListener("DOMContentLoaded", () => {
         bandwidth_bytes_per_second: form.bandwidth_bytes_per_second.value
           ? Number(form.bandwidth_bytes_per_second.value)
           : null,
+        filters: selection.value(),
       };
       if (form.deletions_enabled.checked && !deletionsEnabledAtLoad) {
         body.confirm_deletions = confirmedPhrase || "";

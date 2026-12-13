@@ -44,3 +44,11 @@ def test_the_wizard_does_not_use_a_browser_prompt(http):
     """window.prompt is the wrong instrument for the one control in this
     application that can destroy data."""
     assert "window.prompt" not in http.get("/wizard").text
+
+
+def test_the_options_step_renders_the_same_selection_fieldset_before_backfill(http):
+    body = http.get("/wizard").text
+    assert 'id="selection"' in body
+    assert body.index('id="selection"') < body.index('name="start_backfill"')
+    assert "filters: selection.value()" in body
+    assert "igp.selection.mount" in body

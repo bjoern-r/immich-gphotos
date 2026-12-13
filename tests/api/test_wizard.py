@@ -296,3 +296,21 @@ def test_wizard_routes_require_a_session(tmp_path):
     http = TestClient(create_app(registry), follow_redirects=False)
     response = http.post("/api/wizard/immich", json={"immich_url": BASE, "immich_api_key": "x"})
     assert response.status_code == 401
+
+
+@respx.mock
+def test_saving_the_options_step_re_registers_the_workflow_with_the_tag_filter(rig):
+    http, services, _ = rig
+    mock_server()
+    http.post("/api/wizard/immich", json={"immich_url": BASE, "immich_api_key": "good-key"})
+    respx.post(f"{BASE}/api/workflows").mock(return_value=httpx.Response(201, json={"id": "wf-1"}))
+    http.post("/api/wizard/workflow", json={"webhook_url": "http://igp:8080/hooks/immich"})
+
+    # The mocked server exposes no assetTagFilter, so this must fall back to the
+    # plain workflow: one create, old one deleted, id replaced.
+    respx.delete(f"{BASE}/api/workflows/wf-1").mock(return_value=httpx.Response(200, json={}))
+    respx.post(f"{BASE}/api/workflows").mock(return_value=httpx.Response(201, json={"id": "wf-2"}))
+    response = http.post("/api/wizard/options", json={"filters": {"excluded_tags": ["t-x"]}})
+
+    assert response.status_code == 200
+    assert services.workflow_ids == ["wf-2"]

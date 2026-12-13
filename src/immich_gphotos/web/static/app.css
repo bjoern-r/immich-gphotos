@@ -1337,6 +1337,57 @@ legend {
   border-radius: var(--radius-md);
 }
 
+/* ------------------------------------------------------------------
+   Upload selection -- the shared album/tag pickers (_selection.html)
+   ------------------------------------------------------------------ */
+.choice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-block: var(--space-1);
+}
+
+.checklist {
+  max-height: 12rem;
+  overflow-y: auto;
+  margin-top: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-sunken);
+}
+
+.checklist[aria-disabled="true"] {
+  opacity: 0.5;
+}
+
+.checklist__item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+}
+
+.checklist__meta {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 0.85em;
+}
+
+.checklist__empty {
+  padding: var(--space-2);
+  font-size: 0.9em;
+}
+
+.checklist__missing {
+  color: var(--warn);
+}
+
+.selection-summary {
+  margin: var(--space-3) 0 0;
+  font-size: 0.9em;
+}
+
 /* Reduced motion -- last in the file so it wins. */
 @media (prefers-reduced-motion: reduce) {
   *,

@@ -168,6 +168,7 @@
              grouping says so. -->
         <p class="field__hint">Transfer speed and worker threads apply to every account at once,
           so they live on the <a href="/settings">Settings</a> page rather than here.</p>
+        {% include "_selection.html" %}
         <label><input type="checkbox" name="start_backfill" checked> Start backfilling existing assets now</label>
         <button type="submit" class="btn btn--primary">Save and finish</button>
       </form>
@@ -239,6 +240,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function showPanel(step) {
+    if (step === "options") loadSelectionOnce();
     document.querySelectorAll(".panel[data-panel]").forEach((panel) => {
       panel.hidden = panel.dataset.panel !== step;
     });
@@ -361,9 +363,24 @@ document.addEventListener("DOMContentLoaded", () => {
   // transition and needs the typed phrase.
   const DELETIONS_ENABLE_PHRASE = "ENABLE DELETIONS";
 
+  const selection = igp.selection.mount(document.getElementById("selection"));
+  let selectionLoaded = false;
+  // Loaded when the panel is first shown: by then Immich is connected, so the
+  // album/tag lookups can succeed.
+  function loadSelectionOnce() {
+    if (selectionLoaded) return;
+    selectionLoaded = true;
+    // Start from whatever is saved (re-running the wizard on a configured account).
+    fetch("/api/settings")
+      .then((r) => (r.ok ? r.json() : {}))
+      .catch(() => ({}))
+      .then((s) => selection.load(s.filters || {}, s));
+  }
+
   document.getElementById("options-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.target;
+    if (selection.validate()) return;
     const body = {
       quality: form.quality.value,
       albums_enabled: form.albums_enabled.checked,
@@ -374,6 +391,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // as "clear the cap", so finishing the wizard for a new account would
       // have wiped the container-wide cap every other account is running under.
       start_backfill: form.start_backfill.checked,
+      filters: selection.value(),
     };
     if (form.deletions_enabled.checked) {
       const ok = await igp.confirmPhrase({

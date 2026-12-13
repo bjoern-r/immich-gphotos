@@ -88,6 +88,8 @@ asset.read   asset.download   album.read   album.create   albumAsset.create
 workflow.create   workflow.read   workflow.update   workflow.delete   workflow.logs   plugin.read
 ```
 
+Optionally, add `tag.read` if you want to select or exclude assets by tag (see [Upload selection](#upload-selection)). Without it everything else works; only the tag pickers are disabled.
+
 The wizard names anything you've missed rather than just saying "insufficient permissions", so you can paste a key, see exactly what's wrong, and fix it in one pass.
 
 Note there's no `asset.upload` in that list. This service never writes assets into Immich — the sync only goes one way.
@@ -179,7 +181,23 @@ Per-account encryption at rest isn't offered, and it isn't a gap the project int
 | **Worker threads** | How many uploads run concurrently. Shared by every account — see [Multiple accounts](#multiple-accounts). |
 | **Bandwidth cap** | Upload throughput limit for metered or shared connections. Leave blank for no limit. Shapes long-run average throughput, not the instantaneous rate — see below. Shared by every account — see [Multiple accounts](#multiple-accounts). |
 
-Schedule window, content filters (size caps, RAW, tags, album allowlist) and retry behaviour exist in the engine — the engine correctly gates transfer on a configured window and applies sensible defaults for the rest — but are not yet exposed for editing in this release.
+Schedule window, size caps, the RAW filter and retry behaviour exist in the engine — it gates transfer on a configured window and applies sensible defaults for the rest — but are not yet exposed for editing in this release.
+
+### Upload selection
+
+By default every eligible asset is mirrored. Under **Settings → Upload selection** (and in the last wizard step) you can narrow that, per account:
+
+- **Only selected albums and tags** — an asset is uploaded if it is in *any* selected album **or** has *any* selected tag. It is an "or", not an "and". Child tags count: selecting `Family` also covers `Family/Kids`.
+- **Never upload assets tagged** — an excluded tag always wins, including over a selected album or tag.
+- With no include rules ("Upload everything"), nothing is narrowed except by the exclusions.
+
+This service makes the decision for webhooks, the reconciler and the backfill alike. Assets that were already uploaded are **never removed** from Google Photos when they stop matching; nothing is trashed by a selection change.
+
+Assets that don't match show up on the dashboard as **Skipped by selection**, not as failures. A change to the selection takes effect on the next sync pass, and an asset added to a selected album (or tagged afterwards) is picked up within one reconcile interval — Immich doesn't report either as a change to the asset, so the reconciler re-checks the selection every pass.
+
+Tag rules need the `tag.read` permission on the Immich API key. Without it the tag pickers are disabled and say so; album selection still works.
+
+**What the Immich workflow does.** The workflow that notifies this service is only a traffic reduction; it never decides what is uploaded. With no tag rules, or with any album selected (Immich workflows can't express albums), it stays a plain *asset created* workflow. With tag rules only, the service registers two workflows instead — *metadata extraction* and *tagged* — each with an Immich `assetTagFilter` step ahead of the webhook (a filter on *asset created* would stop every run, because tags from sidecar files don't exist yet at that point). If your Immich has no `assetTagFilter`, the plain workflow is used and the filtering happens only here.
 
 **What the bandwidth cap actually limits.** Each upload waits out its share of the configured rate before that file's bytes move, queueing behind whatever was charged against the cap ahead of it, then the transfer itself runs unthrottled — so the cap holds the average bytes-per-second across uploads to the configured rate, but does not meter the instantaneous rate during any single transfer, which can briefly saturate the link while it runs. A wait long enough to freeze the background loop for an appreciable time (a low cap, a large file, or simply a backlog queued behind both) is not slept out inline: the upload is deferred and retried once that wait has elapsed, so the loop's other work — reconcile, backfill, album sync, the deletion sweep — is never blocked on it.
 

@@ -16,7 +16,10 @@
       <div class="counter"><dt>Synced</dt><dd class="num" id="c-synced">—</dd></div>
       <div class="counter"><dt>Failed</dt><dd class="num" id="c-failed">—</dd></div>
       <div class="counter"><dt>Ineligible</dt><dd class="num" id="c-ineligible">—</dd></div>
+      <div class="counter"><dt>Skipped by selection</dt><dd class="num" id="c-skipped">—</dd></div>
     </dl>
+    <p class="selection-summary"><span id="selection-summary">Selected: everything</span>
+      &middot; <a href="/settings">Change</a></p>
     <div class="meter" id="backfill-meter" hidden>
       <div class="meter__bar"><span class="meter__fill" id="backfill-fill"></span></div>
       <p class="meter__label num" id="backfill-status">Not running</p>
@@ -68,6 +71,28 @@ document.addEventListener("DOMContentLoaded", function () {
     igp.countUp(document.getElementById("c-synced"), counts.synced || 0);
     igp.countUp(document.getElementById("c-failed"), counts.failed || 0);
     igp.countUp(document.getElementById("c-ineligible"), counts.ineligible || 0);
+  }
+
+  function plural(n, word) {
+    return n + " " + word + (n === 1 ? "" : "s");
+  }
+
+  function renderSelection(data) {
+    var skipped = data.skipped_by_selection || {};
+    igp.countUp(
+      document.getElementById("c-skipped"),
+      (skipped.not_selected || 0) + (skipped.tag_excluded || 0)
+    );
+    var sel = data.selection || {};
+    var albums = (sel.album_allowlist || []).length;
+    var tags = (sel.tag_allowlist || []).length;
+    var excluded = (sel.excluded_tags || []).length;
+    var parts = [];
+    if (albums) parts.push(plural(albums, "album"));
+    if (tags) parts.push(plural(tags, "tag"));
+    var text = "Selected: " + (parts.length ? parts.join(", ") : "everything");
+    if (excluded) text += " \u00b7 " + plural(excluded, "excluded tag");
+    document.getElementById("selection-summary").textContent = text;
   }
 
   function renderHero(data) {
@@ -159,6 +184,7 @@ document.addEventListener("DOMContentLoaded", function () {
   function render(data) {
     renderCounters(data.counts || {});
     renderHero(data);
+    renderSelection(data);
     renderBackfill(data.backfill);
     renderActivity(data.events);
     renderDirectReads(data.direct_reads_enabled);

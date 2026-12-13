@@ -125,6 +125,32 @@ def _backfill_check(services: Services) -> Check:
     return Check("backfill", "Backfill", "ok", "Nothing waiting to transfer.")
 
 
+def _selection_check(services: Services) -> Check:
+    """Tag rules cannot be resolved without `tag.read`; without this check the
+    failure would show up only as "nothing is being uploaded"."""
+    f = services.settings.filters
+    if not (f.tag_allowlist or f.excluded_tags):
+        return Check("selection", "Upload selection", "ok", "No tag rules in use.")
+    immich = services.immich
+    if immich is None or isinstance(immich, FakeImmichClient):
+        return Check("selection", "Upload selection", "ok", "Tag rules apply once Immich is connected.")
+    try:
+        granted = immich.key_permissions()
+    except Exception:  # noqa: BLE001 - an unreachable Immich is reported by the other checks
+        return Check("selection", "Upload selection", "ok", "Tag rules are set.")
+    if "tag.read" in granted or "all" in granted:
+        return Check("selection", "Upload selection", "ok", "Tag rules are active.")
+    return Check(
+        "selection",
+        "Upload selection",
+        "attention",
+        "Tag rules are set but the Immich API key lacks the tag.read permission, so no asset can be "
+        "matched against them and uploads are held back until it is added.",
+        "/settings",
+        "Open settings",
+    )
+
+
 def _transfer_check(services: Services) -> Check:
     reason = getattr(services.runtime, "paused_reason", None)
     if reason:
@@ -162,6 +188,7 @@ _PROBES: tuple[tuple[str, str, Callable[[Services], Check]], ...] = (
     ("google", "Google Photos", _google_check),
     ("delivery", "Delivery", _delivery_check),
     ("backfill", "Backfill", _backfill_check),
+    ("selection", "Upload selection", _selection_check),
     ("transfer", "Transfer", _transfer_check),
     ("failures", "Failures", _failures_check),
 )

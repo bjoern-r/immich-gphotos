@@ -33,7 +33,7 @@ def test_settings_groups_fields_by_account_scope(http):
     boundary `accounts.build._merged_settings` already enforces server-side.
     """
     body = http.get("/settings").text
-    assert body.count('class="panel') == 2
+    assert body.count('class="panel') == 3  # this account, upload selection, all accounts
     this_account = body.index("This account")
     all_accounts = body.index("All accounts")
     assert this_account < all_accounts
@@ -101,3 +101,14 @@ def test_settings_load_reports_a_failed_fetch_instead_of_a_silently_blank_form(h
     assert "formError" in fn or "form-error" in fn, (
         "a failed load must surface an inline error, consistent with the rest of the branch"
     )
+
+
+def test_settings_renders_the_upload_selection_fieldset_per_account(http):
+    body = http.get("/settings").text
+    assert 'id="selection"' in body
+    assert "Upload everything" in body and "Only selected albums and tags" in body
+    assert "Never upload assets tagged" in body
+    # Filters are per account, so the fieldset sits above "All accounts".
+    assert body.index("This account") < body.index('id="selection"') < body.index("All accounts")
+    assert "igp.selection.mount" in body
+    assert "filters: selection.value()" in body

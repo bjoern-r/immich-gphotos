@@ -1,0 +1,41 @@
+{# The upload-selection fieldset, shared by Settings and the setup wizard so the
+   two cannot drift (same lesson as Ruling R16 for the API). All behaviour lives
+   in app.js (`igp.selection`); this file is markup only. Include it inside a
+   <form>, then call `igp.selection.mount(document.getElementById("selection"))`. #}
+<fieldset class="panel" id="selection" data-selection style="margin-bottom: var(--space-5);">
+  <legend>Upload selection</legend>
+  <div class="field">
+    <label class="choice"><input type="radio" name="selection_mode" value="all" checked> Upload everything</label>
+    <label class="choice"><input type="radio" name="selection_mode" value="selected"> Only selected albums and tags</label>
+    <p class="field__hint">An asset is uploaded if it is in <em>any</em> selected album or has <em>any</em>
+      selected tag. Child tags count as their parent (<code>Family</code> includes <code>Family/Kids</code>).</p>
+  </div>
+
+  <div data-role="includes" hidden>
+    <div class="field">
+      <span class="field__label">Albums</span>
+      <input type="search" class="input" data-role="album-search" placeholder="Search albums" aria-label="Search albums">
+      <div class="checklist" data-role="album-list" role="group" aria-label="Albums"></div>
+      <p class="field__hint" data-role="album-note"></p>
+    </div>
+    <div class="field">
+      <span class="field__label">Tags</span>
+      <input type="search" class="input" data-role="tag-search" placeholder="Search tags" aria-label="Search tags">
+      <div class="checklist" data-role="tag-list" role="group" aria-label="Tags"></div>
+      <p class="field__hint" data-role="tag-note"></p>
+    </div>
+  </div>
+
+  <div class="field">
+    <span class="field__label">Never upload assets tagged</span>
+    <input type="search" class="input" data-role="exclude-search" placeholder="Search tags" aria-label="Search excluded tags">
+    <div class="checklist" data-role="exclude-list" role="group" aria-label="Excluded tags"></div>
+    <p class="field__hint" data-role="exclude-note">Exclusions win over everything above, including child tags.</p>
+  </div>
+
+  <p class="field__hint">Assets already in Google Photos are never removed when they stop matching.
+    Changes take effect on the next sync pass; assets added to an album are picked up within one
+    reconcile interval.</p>
+  <p class="field__hint" data-role="workflow-status"></p>
+  <p class="field__error" data-role="selection-error" hidden></p>
+</fieldset>

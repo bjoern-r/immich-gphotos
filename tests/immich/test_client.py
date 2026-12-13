@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 
 import httpx
@@ -5,7 +6,7 @@ import pytest
 import respx
 
 from immich_gphotos.immich.client import HttpImmichClient
-from immich_gphotos.immich.protocol import ImmichAuthError, ImmichError
+from immich_gphotos.immich.protocol import ImmichAuthError, ImmichError, WorkflowStep
 
 BASE = "https://immich.test"
 
@@ -281,3 +282,55 @@ def test_asset_taken_at_reads_file_created_at():
 def test_asset_taken_at_is_none_when_immich_has_no_date():
     respx.get(f"{BASE}/api/assets/a1").mock(return_value=httpx.Response(200, json={"id": "a1"}))
     assert client().asset_taken_at("a1") is None
+
+
+@respx.mock
+def test_list_tags_maps_the_hierarchy_fields():
+    respx.get(f"{BASE}/api/tags").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {"id": "t1", "name": "Family", "value": "Family"},
+                {"id": "t2", "name": "Kids", "value": "Family/Kids", "parentId": "t1"},
+            ],
+        )
+    )
+    tags = client().list_tags()
+    assert [(t.id, t.value, t.parent_id) for t in tags] == [
+        ("t1", "Family", None),
+        ("t2", "Family/Kids", "t1"),
+    ]
+
+
+@respx.mock
+def test_tag_asset_ids_pages_through_search_with_tag_ids():
+    route = respx.post(f"{BASE}/api/search/metadata").mock(
+        side_effect=[
+            httpx.Response(200, json={"assets": {"items": [{"id": "a"}], "nextPage": "2"}}),
+            httpx.Response(200, json={"assets": {"items": [{"id": "b"}], "nextPage": None}}),
+        ]
+    )
+    assert client().tag_asset_ids("t1") == ["a", "b"]
+    first = json.loads(route.calls[0].request.read())
+    assert first["tagIds"] == ["t1"]
+    assert "albumIds" not in first
+
+
+@respx.mock
+def test_workflow_filter_steps_come_before_the_webhook_and_trigger_is_configurable():
+    route = respx.post(f"{BASE}/api/workflows").mock(return_value=httpx.Response(201, json={"id": "wf-9"}))
+    client().create_workflow(
+        name="n",
+        url="http://igp/hooks/immich/a",
+        header_name="X-IGP-Secret",
+        header_value="s",
+        trigger="AssetTagged",
+        filter_steps=[WorkflowStep("immich-plugin-core#assetTagFilter", {"tags": ["t1"], "matching": "any"})],
+    )
+    body = json.loads(route.calls.last.request.read())
+    assert body["trigger"] == "AssetTagged"
+    assert [step["method"] for step in body["steps"]] == [
+        "immich-plugin-core#assetTagFilter",
+        "immich-plugin-core#webhook",
+    ]
+    assert body["steps"][0]["config"] == {"tags": ["t1"], "matching": "any"}

@@ -81,3 +81,15 @@ def test_subscribe_status_reports_when_the_stream_dies(http):
     end = body.index("\n  window.igp", start)
     fn = body[start:end]
     assert "onerror" in fn, "subscribeStatus must expose a way for the caller to react to stream failure"
+
+
+def test_app_js_exposes_the_selection_module():
+    from pathlib import Path
+
+    import immich_gphotos
+
+    text = (Path(immich_gphotos.__file__).parent / "web" / "static" / "app.js").read_text()
+    assert "selection: { mount: mountSelection }" in text
+    # Names come from Immich, so they must only ever reach the DOM as text.
+    selection_src = text[text.index("function mountSelection") :]
+    assert "innerHTML" not in selection_src

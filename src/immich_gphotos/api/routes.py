@@ -21,7 +21,7 @@ from immich_gphotos.storage_keys import GLOBAL_SETTING_KEYS, GOOGLE_AUTH_KEY
 from immich_gphotos.storage_keys import SETTINGS_KEY as SETTING_KEY
 from immich_gphotos.sync.backfill import BACKFILL_CURSOR
 from immich_gphotos.sync.throttle import transfer_allowed
-from immich_gphotos.sync.workflows import sync_workflows_safely
+from immich_gphotos.sync.workflows import WORKFLOW_FILTERED_KEY, sync_workflows_safely
 
 router = APIRouter(prefix="/api")
 
@@ -221,6 +221,8 @@ def _settings_view(services: Services) -> dict:
         "worker_threads": services.settings.worker_threads,
         "bandwidth_bytes_per_second": services.settings.bandwidth_bytes_per_second,
         "filters": filters_to_lists(services.settings.filters),
+        "workflow_registered": bool(services.workflow_ids),
+        "workflow_filtered": bool(services.settings_repo.get(WORKFLOW_FILTERED_KEY)),
     }
 
 

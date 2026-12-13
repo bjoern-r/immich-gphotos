@@ -18,6 +18,8 @@ from immich_gphotos.storage_keys import WORKFLOW_ID_KEY
 TAG_FILTER_METHOD = "immich-plugin-core#assetTagFilter"
 WORKFLOW_NAME = "Back up to Google Photos"
 WEBHOOK_URL_KEY = "webhook_url"
+# Whether the registered workflows carry a tag filter (reported to the UI).
+WORKFLOW_FILTERED_KEY = "workflow_filtered"
 
 
 @dataclass(frozen=True)
@@ -93,6 +95,7 @@ def sync_workflows(services: Services, public_url: str | None = None) -> list[st
         for spec in specs
     ]
     repo.set(WORKFLOW_ID_KEY, new_ids)
+    repo.set(WORKFLOW_FILTERED_KEY, any(spec.filter_steps for spec in specs))
     services.workflow_ids = list(new_ids)
 
     leftovers: list[str] = []
