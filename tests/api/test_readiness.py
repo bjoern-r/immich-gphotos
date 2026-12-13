@@ -134,8 +134,10 @@ def test_every_check_reports_rather_than_propagates_when_its_store_raises(rig_se
 
     assert readiness.overall == "needs_setup"
     assert len(readiness.checks) == 7
-    assert all(c.state == "attention" for c in readiness.checks)
-    assert all("store is locked" in c.detail for c in readiness.checks)
+    # The selection check reads only in-memory settings, so it has no store to fail.
+    store_backed = [c for c in readiness.checks if c.id != "selection"]
+    assert all(c.state == "attention" for c in store_backed)
+    assert all("store is locked" in c.detail for c in store_backed)
 
 
 def test_tag_rules_without_tag_read_need_attention(configured_services):
