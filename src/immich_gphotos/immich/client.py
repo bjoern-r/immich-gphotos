@@ -145,6 +145,13 @@ class HttpImmichClient:
             for a in self._request("GET", "/albums").json()
         ]
 
+    # TODO: move `albumIds` / `tagIds` to the `filter` object
+    # (`{"filter": {"albumIds": ..., "tagIds": ...}}`, `SearchFilter` in the
+    # OpenAPI spec). Immich 3.4.2 marks both top-level fields deprecated; they
+    # still work today. `filter` only exists from 3.2.0, and this project still
+    # supports 3.0/3.1 (and v2 for albums), so gate on `server_version()` and
+    # keep the old spelling as the fallback. Add a respx test for each shape and
+    # extend the contract test (`tests/contract/test_immich_openapi.py`).
     def _search_ids(self, filter_body: dict[str, Any]) -> list[str]:
         """Every non-trashed asset id matching `filter_body`, paged through
         `/search/metadata`."""
