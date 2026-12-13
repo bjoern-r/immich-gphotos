@@ -28,6 +28,10 @@ WORKFLOW_PERMISSIONS = frozenset(
     }
 )
 
+# Optional: only needed to select or exclude by tag (`filters.tag_allowlist` /
+# `excluded_tags`). Without it, tag rules cannot be resolved and the UI says so.
+OPTIONAL_PERMISSIONS = frozenset({"tag.read"})
+
 # Exported as the union for contract tests that check these names against
 # Immich's published permission enum. check_immich only requires the
 # workflow subset when the server actually supports workflows.
@@ -46,6 +50,7 @@ class ImmichCheck:
     event_driven: bool = False
     webhook_method_present: bool = False
     missing_permissions: set[str] = field(default_factory=set)
+    tags_available: bool = False
     message: str = ""
 
 
@@ -100,6 +105,7 @@ class Wizard:
             event_driven=event_driven,
             webhook_method_present=webhook_present,
             missing_permissions=missing,
+            tags_available=not (OPTIONAL_PERMISSIONS - granted) or "all" in granted,
             message=message,
         )
 
@@ -110,14 +116,6 @@ class Wizard:
         except GPhotosError as exc:
             return GoogleCheck(ok=False, message=f"{exc.error_class.value}: {exc}")
         return GoogleCheck(ok=True, message="Authenticated.")
-
-    def register_workflow(self, client: ImmichClient, public_url: str, secret: str, header: str) -> str:
-        return client.create_workflow(
-            name="Back up to Google Photos",
-            url=public_url,
-            header_name=header,
-            header_value=secret,
-        )
 
     @staticmethod
     def generate_secret() -> str:

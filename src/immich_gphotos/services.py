@@ -15,7 +15,7 @@ class Services:
     """Everything the HTTP layer needs. Assembled once at startup, injected in tests.
 
     Deliberately not frozen: the wizard and the settings route mutate
-    `runtime`, `backfill`, `immich`, `gphotos`, `settings` and `workflow_id`
+    `runtime`, `backfill`, `immich`, `gphotos`, `settings` and `workflow_ids`
     in place (see `composition.rebuild_runtime`) so a configuration change
     takes effect on the already-running service without a restart.
     """
@@ -33,7 +33,9 @@ class Services:
     wizard: Any = None
     immich: Any = None  # ImmichClient, for the diagnostics page and the wizard/settings live swap
     gphotos: Any = None  # GooglePhotosClient, held only so the live swap can rebuild around it
-    workflow_id: str | None = None  # set once the wizard registers the workflow
+    # Immich workflow ids registered for this account (the wizard / selection
+    # sync). A list because a tag selection needs two workflows (see sync.workflows).
+    workflow_ids: list[str] = field(default_factory=list)
     clock: Clock = field(default_factory=SystemClock)
     redactor: Any = None  # logging.Redactor; shared with the log handler, grown via add_secret
     scratch: Path | None = None  # where ByteResolver stages downloads; needed to rebuild it

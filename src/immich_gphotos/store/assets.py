@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from immich_gphotos.clock import Clock
 from immich_gphotos.logging import Redactor
 from immich_gphotos.models import (
-    ALBUM_EXCLUDED_REASON,
+    SOFT_INELIGIBLE_REASONS,
     Asset,
     AssetState,
     ErrorClass,
@@ -14,6 +14,11 @@ from immich_gphotos.models import (
     Priority,
     StoredAsset,
 )
+
+_SOFT = tuple(sorted(SOFT_INELIGIBLE_REASONS))
+_SOFT_SQL = ",".join("?" * len(_SOFT))
+# Stay under SQLite's bound-variable limit (999 on old builds) in IN (...) lists.
+_CHUNK = 500
 
 
 def _row_to_stored(row: sqlite3.Row) -> StoredAsset:
@@ -63,10 +68,10 @@ class AssetRepo:
         backfill already queued must jump the queue, not sink into it.
 
         Every terminal state (SYNCED, or INELIGIBLE for any reason except
-        `ALBUM_EXCLUDED_REASON`) is otherwise left exactly as found -- this
+        a soft reason, `SOFT_INELIGIBLE_REASONS`) is otherwise left exactly as found -- this
         call never resurrects a row a previous pass decided was done or
-        permanently ineligible. `ALBUM_EXCLUDED_REASON` is the one exception:
-        album membership is mutable and re-resolved every tick (see
+        permanently ineligible. The soft reasons are the exception:
+        album/tag selection is mutable and re-resolved every tick (see
         `sync.eligibility.check_eligibility`), so a row parked there is
         reopened back to PENDING (and re-prioritized like any other
         non-terminal row) instead of staying stuck. Without this, a webhook
@@ -83,16 +88,16 @@ class AssetRepo:
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
                 " ON CONFLICT(immich_id) DO UPDATE SET"
                 "  state = CASE"
-                "    WHEN state = ? AND ineligible_reason = ? THEN ?"
+                f"    WHEN state = ? AND ineligible_reason IN ({_SOFT_SQL}) THEN ?"
                 "    ELSE state"
                 "  END,"
                 "  priority = CASE"
                 "    WHEN state = ? THEN priority"
-                "    WHEN state = ? AND ineligible_reason != ? THEN priority"
+                f"    WHEN state = ? AND ineligible_reason NOT IN ({_SOFT_SQL}) THEN priority"
                 "    ELSE MIN(priority, excluded.priority)"
                 "  END,"
                 "  ineligible_reason = CASE"
-                "    WHEN state = ? AND ineligible_reason = ? THEN NULL"
+                f"    WHEN state = ? AND ineligible_reason IN ({_SOFT_SQL}) THEN NULL"
                 "    ELSE ineligible_reason"
                 "  END,"
                 "  is_trashed = excluded.is_trashed,"
@@ -120,7 +125,7 @@ class AssetRepo:
                     now,
                     # state CASE: reopen a soft (album_excluded) ineligibility.
                     AssetState.INELIGIBLE.value,
-                    ALBUM_EXCLUDED_REASON,
+                    *_SOFT,
                     AssetState.PENDING.value,
                     # priority CASE: SYNCED keeps its priority unconditionally;
                     # INELIGIBLE keeps it only for a genuinely terminal reason.
@@ -128,12 +133,12 @@ class AssetRepo:
                     # MIN(...) branch like any other non-terminal row.
                     AssetState.SYNCED.value,
                     AssetState.INELIGIBLE.value,
-                    ALBUM_EXCLUDED_REASON,
+                    *_SOFT,
                     # ineligible_reason CASE: clear it along with the reopen
                     # above, so a row back in PENDING does not keep showing a
                     # stale reason it no longer has.
                     AssetState.INELIGIBLE.value,
-                    ALBUM_EXCLUDED_REASON,
+                    *_SOFT,
                 ),
             ).fetchone()
         return not AssetState(row["state"]).is_terminal()
@@ -264,6 +269,53 @@ class AssetRepo:
         with self._conn.lock:
             row = self._conn.execute("SELECT * FROM asset WHERE immich_id = ?", (immich_id,)).fetchone()
         return _row_to_stored(row) if row else None
+
+    def counts_by_ineligible_reason(self) -> dict[str, int]:
+        with self._conn.lock:
+            rows = self._conn.execute(
+                "SELECT ineligible_reason AS reason, COUNT(*) AS n FROM asset"
+                " WHERE state = ? AND ineligible_reason IS NOT NULL GROUP BY ineligible_reason",
+                (AssetState.INELIGIBLE.value,),
+            ).fetchall()
+        return {r["reason"]: r["n"] for r in rows}
+
+    def reopen_soft_ineligible(self) -> int:
+        """Reopen every soft-ineligible row (a filters change just invalidated
+        all of those decisions). Synced and terminal rows are untouched."""
+        with self._conn.lock:
+            cur = self._conn.execute(
+                f"UPDATE asset SET state = ?, ineligible_reason = NULL WHERE state = ?"
+                f" AND ineligible_reason IN ({_SOFT_SQL})",
+                (AssetState.PENDING.value, AssetState.INELIGIBLE.value, *_SOFT),
+            )
+        return cur.rowcount
+
+    def reopen_selected(self, ids: Sequence[str] | frozenset[str]) -> int:
+        """Reopen soft-ineligible rows whose id is in `ids`. Chunked so the
+        IN (...) list never exceeds SQLite's variable limit."""
+        pool = list(ids)
+        total = 0
+        for i in range(0, len(pool), _CHUNK):
+            chunk = pool[i : i + _CHUNK]
+            marks = ",".join("?" * len(chunk))
+            with self._conn.lock:
+                cur = self._conn.execute(
+                    f"UPDATE asset SET state = ?, ineligible_reason = NULL WHERE state = ?"
+                    f" AND ineligible_reason IN ({_SOFT_SQL}) AND immich_id IN ({marks})",
+                    (AssetState.PENDING.value, AssetState.INELIGIBLE.value, *_SOFT, *chunk),
+                )
+            total += cur.rowcount
+        return total
+
+    def reopen_soft_except(self, excluded: frozenset[str]) -> int:
+        """Reopen every soft row not in `excluded` (the sweep's no-include-rules
+        case, where "selected" means "everything not excluded")."""
+        with self._conn.lock:
+            rows = self._conn.execute(
+                f"SELECT immich_id FROM asset WHERE state = ? AND ineligible_reason IN ({_SOFT_SQL})",
+                (AssetState.INELIGIBLE.value, *_SOFT),
+            ).fetchall()
+        return self.reopen_selected([r["immich_id"] for r in rows if r["immich_id"] not in excluded])
 
     def counts_by_state(self) -> dict[str, int]:
         with self._conn.lock:

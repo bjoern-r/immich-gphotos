@@ -13,8 +13,15 @@ from immich_gphotos.store.db import connect
 from immich_gphotos.store.events import EventRepo
 from immich_gphotos.sync.bytes import ByteResolver
 from immich_gphotos.sync.runtime import Runtime
+from immich_gphotos.sync.selection import SelectionResolver
 from immich_gphotos.sync.throttle import TokenBucket
 from immich_gphotos.sync.worker import Worker
+
+
+def make_runtime(assets, worker, settings, clock, events, *, immich):
+    return Runtime(
+        assets, worker, settings, clock, events, resolver=SelectionResolver(immich, settings.filters, clock)
+    )
 
 
 def asset(i: str) -> Asset:
@@ -49,7 +56,7 @@ def test_tick_processes_up_to_the_limit(rig):
     assets, events, gphotos, worker, clock, immich = rig
     for i in range(5):
         assets.upsert_pending(asset(str(i)), Priority.WEBHOOK)
-    runtime = Runtime(assets, worker, Settings(), clock, events, immich=immich)
+    runtime = make_runtime(assets, worker, Settings(), clock, events, immich=immich)
     assert runtime.tick(limit=3).processed == 3
     assert runtime.tick(limit=3).processed == 2
 
@@ -65,7 +72,7 @@ def test_outside_the_window_hash_checks_proceed_but_transfer_defers(rig):
     assets.upsert_pending(asset("needs-upload"), Priority.WEBHOOK)
 
     settings = Settings(window=Window(start=time(1, 0), end=time(6, 0)))  # it is 12:00
-    result = Runtime(assets, worker, settings, clock, events, immich=immich).tick(limit=5)
+    result = make_runtime(assets, worker, settings, clock, events, immich=immich).tick(limit=5)
 
     assert result.window_closed is True
     assert result.processed == 2
@@ -89,7 +96,7 @@ def test_an_auth_failure_pauses_the_runtime(rig):
     assets.upsert_pending(asset("a"), Priority.WEBHOOK)
     assets.upsert_pending(asset("b"), Priority.WEBHOOK)
 
-    runtime = Runtime(assets, worker, Settings(worker_threads=1), clock, events, immich=immich)
+    runtime = make_runtime(assets, worker, Settings(worker_threads=1), clock, events, immich=immich)
     result = runtime.tick(limit=5)
 
     assert result.halted is True
@@ -112,7 +119,7 @@ def test_a_pool_size_of_one_never_creates_a_thread_pool(rig):
     assets, events, gphotos, worker, clock, immich = rig
     assets.upsert_pending(asset("a"), Priority.WEBHOOK)
     assets.upsert_pending(asset("b"), Priority.WEBHOOK)
-    runtime = Runtime(assets, worker, Settings(worker_threads=1), clock, events, immich=immich)
+    runtime = make_runtime(assets, worker, Settings(worker_threads=1), clock, events, immich=immich)
     result = runtime.tick(limit=5)
     assert result.processed == 2
     assert runtime._pool is None
@@ -135,7 +142,7 @@ def test_pool_halts_the_batch_without_starting_undispatched_waves(rig):
         # SQLite's unspecified tie-break instead of being deterministic.
         clock.advance(timedelta(seconds=1))
 
-    runtime = Runtime(assets, worker, Settings(worker_threads=2), clock, events, immich=immich)
+    runtime = make_runtime(assets, worker, Settings(worker_threads=2), clock, events, immich=immich)
     result = runtime.tick(limit=4)
 
     assert result.halted is True
@@ -174,7 +181,7 @@ def test_close_mid_tick_falls_back_to_sequential_processing_instead_of_raising(r
         assets.upsert_pending(asset(name), Priority.WEBHOOK)
         clock.advance(timedelta(seconds=1))
 
-    runtime = Runtime(assets, worker, Settings(worker_threads=2), clock, events, immich=immich)
+    runtime = make_runtime(assets, worker, Settings(worker_threads=2), clock, events, immich=immich)
     real_process = worker.process
 
     def process_and_race_a_settings_save(stored, **kwargs):
@@ -208,7 +215,7 @@ def test_run_wave_survives_close_racing_the_submit_call_itself(rig):
     clock.advance(timedelta(seconds=1))
     assets.upsert_pending(asset("b"), Priority.WEBHOOK)
 
-    runtime = Runtime(assets, worker, Settings(worker_threads=2), clock, events, immich=immich)
+    runtime = make_runtime(assets, worker, Settings(worker_threads=2), clock, events, immich=immich)
     real_executor = runtime._executor()
 
     class RacingExecutor:
@@ -249,7 +256,7 @@ def test_album_allowlist_is_not_resolved_when_nothing_is_claimed(rig, tmp_path):
     resolver = ByteResolver(immich, scratch=tmp_path / "scratch")
     worker = Worker(assets, gphotos, resolver, filters, RetryPolicy(jitter=0.0), clock)
     settings = Settings(filters=filters)
-    runtime = Runtime(assets, worker, settings, clock, events, immich=immich)
+    runtime = make_runtime(assets, worker, settings, clock, events, immich=immich)
 
     result = runtime.tick(limit=5)  # nothing enqueued -- claims nothing
 
@@ -276,7 +283,7 @@ def test_a_failed_allowlist_resolution_requeues_the_claimed_batch(rig, tmp_path)
     resolver = ByteResolver(immich, scratch=tmp_path / "scratch")
     worker = Worker(assets, gphotos, resolver, filters, RetryPolicy(jitter=0.0), clock)
     settings = Settings(filters=filters)
-    runtime = Runtime(assets, worker, settings, clock, events, immich=immich)
+    runtime = make_runtime(assets, worker, settings, clock, events, immich=immich)
 
     with pytest.raises(RuntimeError, match="immich unreachable"):
         runtime.tick(limit=5)
@@ -289,7 +296,7 @@ def test_a_failed_allowlist_resolution_requeues_the_claimed_batch(rig, tmp_path)
 def test_a_paused_runtime_does_no_work_until_resumed(rig):
     assets, events, gphotos, worker, clock, immich = rig
     assets.upsert_pending(asset("a"), Priority.WEBHOOK)
-    runtime = Runtime(assets, worker, Settings(), clock, events, immich=immich)
+    runtime = make_runtime(assets, worker, Settings(), clock, events, immich=immich)
     runtime.pause("credentials expired")
     assert runtime.tick().processed == 0
     runtime.resume()
@@ -303,7 +310,7 @@ def test_album_allowlist_is_resolved_and_enforced_per_tick(rig, tmp_path):
 
     Runs two ticks with membership changing in between -- a single tick can
     never exercise "per tick", and this doubles as the I3 regression guard:
-    ALBUM_EXCLUDED_REASON must not be terminal, or an asset added to an
+    the soft not_selected reason must not be terminal, or an asset added to an
     allowed album after the fact would never be re-admitted.
 
     Built with its own Worker (rather than the `rig` one, which is fixed to
@@ -319,7 +326,7 @@ def test_album_allowlist_is_resolved_and_enforced_per_tick(rig, tmp_path):
     resolver = ByteResolver(immich, scratch=tmp_path / "scratch")
     worker = Worker(assets, gphotos, resolver, filters, RetryPolicy(jitter=0.0), clock)
     settings = Settings(filters=filters)
-    runtime = Runtime(assets, worker, settings, clock, events, immich=immich)
+    runtime = make_runtime(assets, worker, settings, clock, events, immich=immich)
 
     first = runtime.tick(limit=5)
 
@@ -329,14 +336,15 @@ def test_album_allowlist_is_resolved_and_enforced_per_tick(rig, tmp_path):
 
     excluded = assets.get("not-in-album")
     assert excluded.state == AssetState.INELIGIBLE
-    assert excluded.ineligible_reason == "album_excluded"
+    assert excluded.ineligible_reason == "not_selected"
 
     # Membership changes: "not-in-album" is added to the allowed album. A
     # webhook or reconciler pass touching this asset again -- upsert_pending
-    # -- is what reopens a soft (album_excluded) ineligibility back to
+    # -- is what reopens a soft (not_selected) ineligibility back to
     # PENDING; see store.assets.AssetRepo.upsert_pending.
     immich.albums["album-1"].append("not-in-album")
     assert assets.upsert_pending(asset("not-in-album"), Priority.WEBHOOK) is True
+    clock.advance(timedelta(seconds=61))  # past the resolver's cache TTL
 
     second = runtime.tick(limit=5)
 
@@ -384,7 +392,7 @@ def test_a_deferred_backlog_drains_at_the_configured_bandwidth_cap(tmp_path):
         bandwidth=TokenBucket(rate_bytes_per_second=rate, clock=clock),
         sleep=sleeps.append,
     )
-    runtime = Runtime(assets, worker, Settings(worker_threads=1), clock, events, immich=immich)
+    runtime = make_runtime(assets, worker, Settings(worker_threads=1), clock, events, immich=immich)
     for i in ids:
         assets.upsert_pending(asset(i), Priority.BACKFILL)
 

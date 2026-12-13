@@ -16,6 +16,7 @@ from immich_gphotos.store.assets import AssetRepo
 from immich_gphotos.sync.backoff import next_delay, should_quarantine
 from immich_gphotos.sync.bytes import ByteResolver
 from immich_gphotos.sync.eligibility import check_eligibility
+from immich_gphotos.sync.selection import Selection
 from immich_gphotos.sync.throttle import TokenBucket
 
 HALT_RETRY_DELAY = timedelta(minutes=10)
@@ -119,7 +120,7 @@ class Worker:
         stored: StoredAsset,
         *,
         transfer_allowed: bool = True,
-        album_allowlist_ids: frozenset[str] | None = None,
+        selection: Selection | None = None,
     ) -> WorkerResult:
         """Process one asset.
 
@@ -132,10 +133,8 @@ class Worker:
         schedule window, is handed back to the queue rather than uploaded --
         see the `deferred` branch below.
 
-        `album_allowlist_ids` is the set of Immich asset ids the runtime
-        resolved (once per tick, from `filters.album_allowlist`) as
-        belonging to an allowed album. It is only consulted when
-        `filters.album_allowlist` is actually set.
+        `selection` is the upload selection the runtime resolved (once per
+        tick) to included/excluded asset ids -- see `sync.selection`.
         """
         asset = stored.asset
         # `_throttle_prepaid` must only ever hold assets that are genuinely
@@ -151,7 +150,7 @@ class Worker:
         # are exactly the paths that must keep it.
         retain_prepaid = False
         try:
-            reason = check_eligibility(asset, self._filters, album_allowlist_ids)
+            reason = check_eligibility(asset, self._filters, selection)
             if reason is not None:
                 self._assets.mark_ineligible(asset.immich_id, reason)
                 return WorkerResult(AssetState.INELIGIBLE, reason=reason)

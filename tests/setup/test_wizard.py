@@ -82,18 +82,6 @@ def test_google_check_reports_an_auth_failure_plainly():
     assert "auth" in check.message.lower()
 
 
-def test_register_workflow_passes_the_secret_through():
-    client = FakeImmichClient()
-    workflow_id = Wizard().register_workflow(
-        client,
-        public_url="http://igp:8080/hooks/immich",
-        secret="s3cret",
-        header="X-IGP-Secret",
-    )
-    assert workflow_id == "wf-1"
-    assert client.created_workflows[0]["url"] == "http://igp:8080/hooks/immich"
-
-
 def test_generated_secrets_are_long_and_unique():
     wizard = Wizard()
     a, b = wizard.generate_secret(), wizard.generate_secret()

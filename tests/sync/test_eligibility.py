@@ -3,6 +3,7 @@ from dataclasses import replace
 from immich_gphotos.config import Filters
 from immich_gphotos.models import Asset
 from immich_gphotos.sync.eligibility import check_eligibility
+from immich_gphotos.sync.selection import Selection
 
 BASE = Asset(
     immich_id="a1",
@@ -61,33 +62,43 @@ def test_raw_filter_is_case_insensitive():
     assert check_eligibility(BASE, f) is None
 
 
-def test_excluded_tag():
+def sel(included=None, excluded=()):
+    return Selection(None if included is None else frozenset(included), frozenset(excluded))
+
+
+def test_excluded_tag_blocks_by_asset_id():
+    f = Filters(excluded_tags=frozenset({"tag-private"}))
+    assert check_eligibility(BASE, f, sel(excluded={"a1"})) == "tag_excluded"
+    assert check_eligibility(BASE, f, sel(excluded={"someone-else"})) is None
+
+
+def test_asset_tags_field_is_no_longer_consulted():
+    """Immich search never returns tags, so only the resolved Selection counts."""
     f = Filters(excluded_tags=frozenset({"private"}))
-    assert check_eligibility(replace(BASE, tags=("private",)), f) == "tag_excluded"
+    assert check_eligibility(replace(BASE, tags=("private",)), f, sel()) is None
 
 
-def test_album_allowlist_admits_a_member_and_excludes_a_non_member():
+def test_include_rules_admit_members_and_reject_the_rest():
     f = Filters(album_allowlist=frozenset({"album-1"}))
-    member = check_eligibility(BASE, f, frozenset({"a1", "other-asset"}))
-    assert member is None
-
-    non_member = check_eligibility(replace(BASE, immich_id="not-in-album"), f, frozenset({"a1"}))
-    assert non_member == "album_excluded"
+    assert check_eligibility(BASE, f, sel(included={"a1", "other"})) is None
+    other = replace(BASE, immich_id="not-in-album")
+    assert check_eligibility(other, f, sel(included={"a1"})) == "not_selected"
 
 
-def test_album_allowlist_unset_ignores_membership_entirely():
-    """No allowlist configured -- the common case -- must not be affected by
-    whatever membership information (or lack of it) is passed in."""
+def test_exclusion_wins_over_inclusion():
+    f = Filters(album_allowlist=frozenset({"album-1"}), excluded_tags=frozenset({"t"}))
+    assert check_eligibility(BASE, f, sel(included={"a1"}, excluded={"a1"})) == "tag_excluded"
+
+
+def test_no_include_rules_means_everything_is_uploaded():
     assert check_eligibility(BASE, Filters(), None) is None
-    assert check_eligibility(BASE, Filters(), frozenset()) is None
+    assert check_eligibility(BASE, Filters(), sel()) is None
+    assert check_eligibility(BASE, Filters(), sel(excluded={"zzz"})) is None
 
 
-def test_album_allowlist_set_but_no_membership_supplied_fails_closed():
-    """A configured allowlist with no resolved membership (e.g. a caller that
-    forgot to resolve it) must exclude rather than silently admit everything --
-    that would defeat the point of an allowlist."""
-    f = Filters(album_allowlist=frozenset({"album-1"}))
-    assert check_eligibility(BASE, f, None) == "album_excluded"
+def test_an_empty_include_set_admits_nothing():
+    """Rules exist but match no assets: nothing is selected (distinct from None)."""
+    assert check_eligibility(BASE, Filters(), sel(included=())) == "not_selected"
 
 
 def test_reasons_are_stable_strings():

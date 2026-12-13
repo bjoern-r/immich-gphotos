@@ -13,7 +13,7 @@ class AssetState(StrEnum):
         """Terminal means the reconciler will not re-enqueue it.
 
         This is true of every INELIGIBLE row *except* one whose
-        `ineligible_reason` is `ALBUM_EXCLUDED_REASON` -- see that constant
+        `ineligible_reason` is a soft reason (`SOFT_INELIGIBLE_REASONS`) -- see that constant
         and `store.assets.AssetRepo.upsert_pending`, which is where that
         distinction is actually enforced (this method only ever sees a
         bare `AssetState`, not the reason, so it cannot make the
@@ -22,18 +22,24 @@ class AssetState(StrEnum):
         return self in {AssetState.SYNCED, AssetState.INELIGIBLE}
 
 
-# `sync.eligibility.check_eligibility` returns this as the ineligibility
-# reason when `filters.album_allowlist` is set and the asset is not (yet, or
-# any longer) a member of an allowed album. Album membership is mutable and
-# resolved fresh every tick, so -- unlike every other ineligibility reason --
-# this one must not stick forever the way plain INELIGIBLE otherwise does:
-# `store.assets.AssetRepo.upsert_pending` reopens a row carrying this exact
-# reason back to PENDING instead of leaving it terminal, which is what lets a
-# later webhook or reconciler pass actually re-evaluate membership. Shared
-# between the two modules (rather than each hardcoding the string "album_
-# excluded") so the producer and the one place that must special-case it can
-# never drift apart.
-ALBUM_EXCLUDED_REASON = "album_excluded"
+# `sync.eligibility.check_eligibility` returns this when the upload selection
+# has include rules (albums and/or tags) and the asset matches none of them.
+# Selection is mutable -- an asset can be added to an album, or tagged, long
+# after Immich last touched its `updatedAt` -- so this reason, unlike every
+# other ineligibility reason, must not stick forever. See
+# `SOFT_INELIGIBLE_REASONS`.
+NOT_SELECTED_REASON = "not_selected"
+TAG_EXCLUDED_REASON = "tag_excluded"
+
+# Ineligibility reasons that depend on mutable selection state and so can be
+# reopened: `store.assets.AssetRepo.upsert_pending` (a webhook/reconcile pass
+# touching the row), `AssetRepo.reopen_selected` (the per-reconcile selection
+# sweep) and a filters settings change all move such a row back to PENDING.
+# "album_excluded" is the legacy spelling of NOT_SELECTED_REASON, kept so rows
+# written before the selection rework can still reopen. Every other reason
+# (trashed, offline, too_large, ...) is a property of the asset and stays
+# terminal. Shared so producer and consumers cannot drift apart.
+SOFT_INELIGIBLE_REASONS = frozenset({NOT_SELECTED_REASON, TAG_EXCLUDED_REASON, "album_excluded"})
 
 
 class Outcome(StrEnum):

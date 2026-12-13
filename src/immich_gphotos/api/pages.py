@@ -66,11 +66,12 @@ def diagnostics_page(request: Request):
     # Immich's own account of what the workflow did, so a broken webhook path is
     # diagnosable from here rather than only from our silence.
     workflow_logs = []
-    if services.immich is not None and services.workflow_id:
-        try:
-            workflow_logs = services.immich.workflow_logs(services.workflow_id)
-        except Exception as exc:  # diagnostics must never 500
-            services.events.add("warn", f"could not read workflow logs: {exc}")
+    if services.immich is not None:
+        for workflow_id in services.workflow_ids:
+            try:
+                workflow_logs.extend(services.immich.workflow_logs(workflow_id))
+            except Exception as exc:  # diagnostics must never 500
+                services.events.add("warn", f"could not read workflow logs: {exc}")
     return _render(
         "diagnostics.html",
         request,

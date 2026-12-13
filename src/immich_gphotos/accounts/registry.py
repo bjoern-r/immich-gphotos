@@ -498,30 +498,27 @@ class AccountRegistry:
                 return None
 
             warning = None
-            workflow_id = account.services.workflow_id
+            workflow_ids = list(account.services.workflow_ids)
             immich = account.services.immich
-            if workflow_id:
+            failed: list[str] = []
+            for workflow_id in workflow_ids:
                 if immich is not None and hasattr(immich, "delete_workflow"):
                     try:
                         immich.delete_workflow(workflow_id)
                     except Exception as exc:  # noqa: BLE001 - best effort by design, see docstring
-                        warning = (
-                            f"Could not delete workflow {workflow_id} in Immich ({exc}). "
-                            "Remove it there by hand, or it will keep firing into a rejected webhook."
-                        )
+                        failed.append(f"{workflow_id} ({exc})")
                 else:
-                    # `ImmichClient` mandates `delete_workflow` now, so a real
-                    # client (fake or HTTP) always has it -- this only fires for
-                    # `immich is None` or a minimal hand-built test double that
-                    # predates the method. Either way a `workflow_id` was
-                    # recorded, so a workflow may genuinely still exist in
-                    # Immich: warn exactly as a failed delete would rather than
-                    # silently doing nothing, which is the one outcome the
-                    # warning mechanism exists to prevent.
-                    warning = (
-                        f"Could not delete workflow {workflow_id} in Immich (no client available). "
-                        "Remove it there by hand, or it will keep firing into a rejected webhook."
-                    )
+                    # `ImmichClient` mandates `delete_workflow`, so a real client
+                    # always has it -- this only fires for `immich is None` or a
+                    # minimal test double. A workflow id was recorded, so one may
+                    # still exist in Immich: warn as a failed delete would rather
+                    # than silently doing nothing.
+                    failed.append(f"{workflow_id} (no client available)")
+            if failed:
+                warning = (
+                    f"Could not delete workflow {', '.join(failed)} in Immich. "
+                    "Remove it there by hand, or it will keep firing into a rejected webhook."
+                )
 
             account.stop.set()
             # `LoopsHandle.run_forever` only checks `stop` between iterations, and

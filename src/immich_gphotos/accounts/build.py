@@ -44,7 +44,7 @@ from immich_gphotos.storage_keys import (
     IMMICH_URL_KEY,
     SECRET_KEY,
     SETTINGS_KEY,
-    WORKFLOW_ID_KEY,
+    read_workflow_ids,
 )
 from immich_gphotos.store.albums import AlbumRepo
 from immich_gphotos.store.assets import AssetRepo
@@ -67,7 +67,10 @@ _SETTINGS_KEYS = (
     "deletions_enabled",
     "worker_threads",
     "bandwidth_bytes_per_second",
+    "filters",
 )
+
+_FILTER_FIELDS = ("album_allowlist", "tag_allowlist", "excluded_tags")
 
 
 def _validated(key: str, value: object) -> object | None:
@@ -97,7 +100,34 @@ def _validated(key: str, value: object) -> object | None:
         if isinstance(value, int) and not isinstance(value, bool) and value >= MIN_BANDWIDTH_BYTES_PER_SECOND:
             return value
         return None
+    if key == "filters":
+        return _validated_filters(value)
     return None
+
+
+def _id_list(value: object) -> frozenset[str] | None:
+    """A list of non-empty strings as a frozenset, else None (malformed)."""
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        return None
+    return frozenset(value)
+
+
+def _validated_filters(value: object) -> dict[str, frozenset[str] | None] | None:
+    """The per-account selection: `{album_allowlist, tag_allowlist,
+    excluded_tags}`, each a list of id strings. An empty include list means
+    `None` ("no include rule"); a malformed field is ignored on its own so one
+    bad entry cannot discard the rest. Returns None when nothing is valid."""
+    if not isinstance(value, dict):
+        return None
+    out: dict[str, frozenset[str] | None] = {}
+    for name in _FILTER_FIELDS:
+        if name not in value:
+            continue
+        ids = _id_list(value[name])
+        if ids is None:
+            continue
+        out[name] = ids if (ids or name == "excluded_tags") else None
+    return out or None
 
 
 def _merged_settings(immich_url: str, stored: object, stored_global: object = None) -> Settings:
@@ -149,7 +179,12 @@ def _merged_settings(immich_url: str, stored: object, stored_global: object = No
             if validated is not None:
                 overrides[key] = validated
 
-    return replace(Settings(immich_url=immich_url), **overrides)
+    defaults = Settings(immich_url=immich_url)
+    filter_overrides = overrides.pop("filters", None)
+    if filter_overrides:
+        # Only the selection fields; the other `Filters` knobs keep defaults.
+        overrides["filters"] = replace(defaults.filters, **filter_overrides)
+    return replace(defaults, **overrides)
 
 
 def build_account_services(
@@ -243,7 +278,7 @@ def build_account_services(
         gate=gate,
     )
 
-    workflow_id = settings_repo.get(WORKFLOW_ID_KEY)
+    workflow_ids = read_workflow_ids(settings_repo)
     services = Services(
         assets=assets,
         albums=albums,
@@ -257,7 +292,7 @@ def build_account_services(
         wizard=Wizard(),
         immich=immich,
         gphotos=gphotos,
-        workflow_id=str(workflow_id) if workflow_id else None,
+        workflow_ids=workflow_ids,
         clock=clock,
         redactor=redactor,
         scratch=scratch,

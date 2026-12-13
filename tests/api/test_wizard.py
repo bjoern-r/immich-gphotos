@@ -210,8 +210,8 @@ def test_workflow_registration_stores_the_id_and_uses_the_running_secret(rig):
 
     assert response.status_code == 200
     assert response.json()["workflow_id"] == "wf-42"
-    assert services.settings_repo.get(WORKFLOW_ID_KEY) == "wf-42"
-    assert services.workflow_id == "wf-42"
+    assert services.settings_repo.get(WORKFLOW_ID_KEY) == ["wf-42"]
+    assert services.workflow_ids == ["wf-42"]
 
     sent = json.loads(route.calls.last.request.read())
     header = sent["steps"][0]["config"]

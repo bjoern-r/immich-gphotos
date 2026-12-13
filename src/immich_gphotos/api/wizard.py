@@ -32,7 +32,8 @@ from immich_gphotos.immich.fake import FakeImmichClient
 from immich_gphotos.immich.protocol import ImmichError
 from immich_gphotos.logging import Redactor
 from immich_gphotos.services import Services
-from immich_gphotos.storage_keys import GOOGLE_AUTH_KEY, IMMICH_KEY_KEY, IMMICH_URL_KEY, WORKFLOW_ID_KEY
+from immich_gphotos.storage_keys import GOOGLE_AUTH_KEY, IMMICH_KEY_KEY, IMMICH_URL_KEY, read_workflow_ids
+from immich_gphotos.sync.workflows import sync_workflows
 
 router = APIRouter(prefix="/api/wizard")
 
@@ -67,7 +68,7 @@ def wizard_status(request: Request) -> dict:
         services.settings_repo.get(IMMICH_URL_KEY) and services.settings_repo.get(IMMICH_KEY_KEY)
     )
     google_configured = bool(services.settings_repo.get(GOOGLE_AUTH_KEY))
-    workflow_id = services.settings_repo.get(WORKFLOW_ID_KEY)
+    workflow_ids = read_workflow_ids(services.settings_repo)
 
     mode = None
     immich_is_real = services.immich is not None and not isinstance(services.immich, FakeImmichClient)
@@ -81,7 +82,8 @@ def wizard_status(request: Request) -> dict:
     return {
         "immich_configured": immich_configured,
         "google_configured": google_configured,
-        "workflow_id": workflow_id,
+        "workflow_id": ", ".join(workflow_ids) or None,
+        "workflow_ids": workflow_ids,
         "immich_url": services.settings_repo.get(IMMICH_URL_KEY) or "",
         "mode": mode,
     }
@@ -121,6 +123,7 @@ def wizard_immich(payload: ImmichRequest, request: Request) -> dict:
         "version": list(check.version) if check.version else None,
         "event_driven": check.event_driven,
         "webhook_method_present": check.webhook_method_present,
+        "tags_available": check.tags_available,
         "mode": _mode(check.event_driven),
         "message": check.message,
     }
@@ -163,14 +166,11 @@ def wizard_workflow(payload: WorkflowRequest, request: Request) -> dict:
     # Reuse the secret build_account_services already generated and persisted
     # at boot (itself produced by Wizard.generate_secret) -- never mint a second one,
     # or the receiver at /hooks/immich would check against a secret the
-    # workflow was never told about.
+    # workflow was never told about. `sync_workflows` builds the workflow(s)
+    # from whatever selection is saved *now*; the options step calls it again
+    # after the user picks one.
     try:
-        workflow_id = services.wizard.register_workflow(
-            services.immich,
-            public_url=webhook_url,
-            secret=services.webhook_secret,
-            header=services.webhook_header,
-        )
+        workflow_ids = sync_workflows(services, public_url=webhook_url)
     except ImmichError as exc:
         # `immich/client.py` only ever builds `ImmichError` messages from the
         # method, path and status code -- never a header or body -- so there
@@ -180,10 +180,8 @@ def wizard_workflow(payload: WorkflowRequest, request: Request) -> dict:
         message = services.redactor.scrub(str(exc)) if services.redactor is not None else str(exc)
         raise HTTPException(status_code=422, detail=f"workflow registration failed: {message}") from exc
 
-    services.settings_repo.set(WORKFLOW_ID_KEY, workflow_id)
-    services.workflow_id = workflow_id
     services.events.add("info", "setup wizard: workflow registered")
-    return {"ok": True, "workflow_id": workflow_id}
+    return {"ok": True, "workflow_id": ", ".join(workflow_ids), "workflow_ids": workflow_ids}
 
 
 @router.post("/options")

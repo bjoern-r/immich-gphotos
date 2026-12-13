@@ -41,6 +41,7 @@ from immich_gphotos.sync.deletions import DeletionSweeper
 from immich_gphotos.sync.loops import BackgroundLoops
 from immich_gphotos.sync.reconciler import Reconciler
 from immich_gphotos.sync.runtime import Runtime
+from immich_gphotos.sync.selection import SelectionResolver
 from immich_gphotos.sync.throttle import TokenBucket
 from immich_gphotos.sync.worker import Worker
 
@@ -59,7 +60,7 @@ def _close_outgoing_immich_client(client: Any, pool: Any) -> None:
     called just above this, asked that pool to stop accepting new
     submissions but deliberately did not wait for what it had already
     accepted -- those threads may still be calling into this same client
-    (a download via the resolver, or an album-allowlist lookup) when we get
+    (a download via the resolver, or a selection lookup) when we get
     here.
 
     So the close itself happens on a short-lived background thread that
@@ -137,7 +138,8 @@ def build_runtime_graph(
         bandwidth=bandwidth,
         gate=gate,
     )
-    runtime = Runtime(assets, worker, settings, clock, events, immich=immich)
+    resolver = SelectionResolver(immich, settings.filters, clock)
+    runtime = Runtime(assets, worker, settings, clock, events, resolver=resolver)
     backfill = BackfillJob(immich, assets, cursors, settings)
     loops = BackgroundLoops(
         runtime=runtime,
@@ -149,6 +151,7 @@ def build_runtime_graph(
         clock=clock,
         events=events,
         assets=assets,
+        resolver=resolver,
     )
     return runtime, backfill, loops
 

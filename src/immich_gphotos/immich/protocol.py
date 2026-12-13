@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -29,6 +30,22 @@ class ImmichAlbum:
     asset_count: int
 
 
+@dataclass(frozen=True)
+class ImmichTag:
+    id: str
+    name: str
+    value: str  # full path, e.g. "Family/Kids"
+    parent_id: str | None = None
+
+
+@dataclass(frozen=True)
+class WorkflowStep:
+    """One step of an Immich workflow: a plugin method key plus its config."""
+
+    method: str
+    config: dict
+
+
 class ImmichClient(Protocol):
     def server_version(self) -> tuple[int, int, int]: ...
     def key_permissions(self) -> set[str]: ...
@@ -45,6 +62,17 @@ class ImmichClient(Protocol):
     def asset_taken_at(self, asset_id: str) -> str | None: ...
     def list_albums(self) -> list[ImmichAlbum]: ...
     def album_asset_ids(self, album_id: str) -> list[str]: ...
-    def create_workflow(self, *, name: str, url: str, header_name: str, header_value: str) -> str: ...
+    def list_tags(self) -> list[ImmichTag]: ...
+    def tag_asset_ids(self, tag_id: str) -> list[str]: ...
+    def create_workflow(
+        self,
+        *,
+        name: str,
+        url: str,
+        header_name: str,
+        header_value: str,
+        trigger: str = "AssetCreate",
+        filter_steps: Sequence[WorkflowStep] = (),
+    ) -> str: ...
     def workflow_logs(self, workflow_id: str) -> list[dict]: ...
     def delete_workflow(self, workflow_id: str) -> None: ...

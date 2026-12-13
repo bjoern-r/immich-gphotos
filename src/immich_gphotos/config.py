@@ -38,8 +38,14 @@ class Filters:
     allowed_types: frozenset[str] = frozenset({"IMAGE", "VIDEO"})
     skip_raw: bool = False
     include_archived: bool = True
+    # The upload selection. All three hold Immich *ids* (not names), resolved
+    # to asset ids by `sync.selection.SelectionResolver`. An asset is uploaded
+    # when it is in ANY allowed album or has ANY allowed tag (a child tag
+    # counts as its parent); `None` for both include sets means "no include
+    # rules", i.e. everything. `excluded_tags` always wins.
     excluded_tags: frozenset[str] = frozenset()
     album_allowlist: frozenset[str] | None = None
+    tag_allowlist: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)

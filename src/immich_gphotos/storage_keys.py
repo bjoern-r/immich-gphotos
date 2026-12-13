@@ -10,6 +10,9 @@ SECRET_KEY = "webhook_secret"
 IMMICH_URL_KEY = "immich_url"
 IMMICH_KEY_KEY = "immich_api_key"
 GOOGLE_AUTH_KEY = "google_auth_data"
+# The Immich workflow ids this account registered. A JSON list; installs that
+# predate the selection filters stored one bare string, which
+# `read_workflow_ids` still understands.
 WORKFLOW_ID_KEY = "workflow_id"
 
 # The admin password and live session token. Defined here rather than in
@@ -40,3 +43,13 @@ LEGACY_WEBHOOK_ACCOUNT_KEY = "legacy_webhook_account"
 # be circular. `api.app` re-exports this name for its existing importers
 # (`resolve_account`, and tests that reach for `api.app.ACCOUNT_COOKIE`).
 ACCOUNT_COOKIE = "igp_account"
+
+
+def read_workflow_ids(settings_repo) -> list[str]:  # noqa: ANN001 - SettingRepo; avoids an import cycle
+    """The stored workflow ids as a list, accepting the legacy single string."""
+    raw = settings_repo.get(WORKFLOW_ID_KEY)
+    if isinstance(raw, str):
+        return [raw] if raw else []
+    if isinstance(raw, list):
+        return [i for i in raw if isinstance(i, str) and i]
+    return []

@@ -49,14 +49,14 @@ def test_backfill_and_wizard_and_workflow_are_wired(tmp_path):
     """The /api/backfill/* routes use services.backfill unconditionally; if it
     defaults to None those routes 500. The wizard and immich client must also be
     populated so the setup and diagnostics routes work. On a fresh database no
-    workflow has been created yet, so workflow_id must read back as None
+    workflow has been created yet, so workflow_ids must read back as empty
     rather than some leftover or hardcoded value."""
     services, _ = build_account_services(tmp_path, env={})
     assert services.backfill is not None
     assert services.wizard is not None
     assert services.immich is not None
     assert services.clock is not None
-    assert services.workflow_id is None
+    assert services.workflow_ids == []
 
 
 def test_a_persisted_setting_survives_a_rebuild_of_the_services(tmp_path):

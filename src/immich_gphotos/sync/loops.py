@@ -33,6 +33,7 @@ class BackgroundLoops:
         clock: Clock,
         events: EventRepo,
         assets=None,  # noqa: ANN001 - AssetRepo; only needed for the periodic stale-upload sweep
+        resolver=None,  # noqa: ANN001 - SelectionResolver; only needed for the selection sweep
     ) -> None:
         self._runtime = runtime
         self._reconciler = reconciler
@@ -43,6 +44,7 @@ class BackgroundLoops:
         self._clock = clock
         self._events = events
         self._assets = assets
+        self._resolver = resolver
         self._next_reconcile: datetime | None = None
         self._paused_at: datetime | None = None
 
@@ -68,7 +70,7 @@ class BackgroundLoops:
         # Was called bare, unlike every other step below -- the one gap in
         # this method's own "one failing loop must not kill the rest"
         # guarantee. A raise here (a settings save racing an in-flight tick,
-        # an Immich failure inside the album allowlist resolution, or a
+        # an Immich failure inside the selection resolution, or a
         # sqlite error from mark_ineligible/media_key_for_checksum, both of
         # which sit outside Worker.process's own try block) used to abort
         # this whole iterate() call, skipping reconcile, stale-upload
@@ -83,6 +85,8 @@ class BackgroundLoops:
                     self._assets.requeue_stale_uploading,
                     STALE_UPLOAD_AGE,
                 )
+            if self._assets is not None and self._resolver is not None:
+                self._safely("selection sweep", self._sweep_selection)
             self._next_reconcile = now + self._settings.reconcile_interval
             ran["reconciled"] = True
 
@@ -96,6 +100,26 @@ class BackgroundLoops:
             self._safely("backfill", self._backfill.run_slice)
 
         return ran
+
+    def _sweep_selection(self) -> None:
+        """Reopen soft-ineligible rows the current selection now admits.
+
+        Adding an asset to an album changes nothing in Immich's timestamps and
+        tagging only bumps `updatedAt` via a sidecar re-extraction that
+        sometimes never happens, so the reconciler alone would leave an asset
+        selected after the fact parked as `not_selected` forever. Re-resolving
+        the selection once per reconcile and reopening what it admits covers
+        both. Rows still excluded are simply re-marked on their next claim.
+        A resolution failure raises (and `_safely` records it): nothing is
+        reopened on a guess.
+        """
+        selection = self._resolver.resolve()
+        if selection.included is None:
+            reopened = self._assets.reopen_soft_except(selection.excluded)
+        else:
+            reopened = self._assets.reopen_selected(selection.included - selection.excluded)
+        if reopened:
+            self._events.add("info", f"selection sweep: {reopened} asset(s) now selected")
 
     def _sweep_deletions(self) -> None:
         try:

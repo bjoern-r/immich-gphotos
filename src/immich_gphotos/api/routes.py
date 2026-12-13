@@ -2,6 +2,7 @@ from dataclasses import replace
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from immich_gphotos.composition import rebuild_runtime
@@ -9,13 +10,18 @@ from immich_gphotos.config import (
     MAX_WORKER_THREADS,
     MIN_BANDWIDTH_BYTES_PER_SECOND,
     MIN_WORKER_THREADS,
+    Filters,
     Quality,
 )
+from immich_gphotos.immich.fake import FakeImmichClient
+from immich_gphotos.immich.protocol import ImmichAuthError, ImmichError
+from immich_gphotos.models import NOT_SELECTED_REASON, TAG_EXCLUDED_REASON
 from immich_gphotos.services import Services
 from immich_gphotos.storage_keys import GLOBAL_SETTING_KEYS, GOOGLE_AUTH_KEY
 from immich_gphotos.storage_keys import SETTINGS_KEY as SETTING_KEY
 from immich_gphotos.sync.backfill import BACKFILL_CURSOR
 from immich_gphotos.sync.throttle import transfer_allowed
+from immich_gphotos.sync.workflows import sync_workflows_safely
 
 router = APIRouter(prefix="/api")
 
@@ -44,6 +50,41 @@ router = APIRouter(prefix="/api")
 DELETIONS_ENABLE_PHRASE = "ENABLE DELETIONS"
 
 
+class FiltersPatch(BaseModel):
+    """The upload selection, as ids Immich assigned (never names).
+
+    Both include lists empty means "upload everything"; `excluded_tags` always
+    wins. Sent whole: a PUT replaces the entire selection.
+    """
+
+    album_allowlist: list[str] = Field(default_factory=list)
+    tag_allowlist: list[str] = Field(default_factory=list)
+    excluded_tags: list[str] = Field(default_factory=list)
+
+    @field_validator("album_allowlist", "tag_allowlist", "excluded_tags")
+    @classmethod
+    def _clean(cls, ids: list[str]) -> list[str]:
+        return sorted({i for i in ids if i})
+
+
+def filters_from_lists(base: Filters, lists: dict[str, list[str]]) -> Filters:
+    """`base` with the selection replaced; an empty include list means None."""
+    return replace(
+        base,
+        album_allowlist=frozenset(lists["album_allowlist"]) or None,
+        tag_allowlist=frozenset(lists["tag_allowlist"]) or None,
+        excluded_tags=frozenset(lists["excluded_tags"]),
+    )
+
+
+def filters_to_lists(filters: Filters) -> dict[str, list[str]]:
+    return {
+        "album_allowlist": sorted(filters.album_allowlist or ()),
+        "tag_allowlist": sorted(filters.tag_allowlist or ()),
+        "excluded_tags": sorted(filters.excluded_tags),
+    }
+
+
 class SettingsPatch(BaseModel):
     quality: Quality | None = None
     albums_enabled: bool | None = None
@@ -51,6 +92,7 @@ class SettingsPatch(BaseModel):
     confirm_deletions: str | None = None
     worker_threads: int | None = Field(default=None, ge=MIN_WORKER_THREADS, le=MAX_WORKER_THREADS)
     bandwidth_bytes_per_second: int | None = Field(default=None, ge=MIN_BANDWIDTH_BYTES_PER_SECOND)
+    filters: FiltersPatch | None = None
 
 
 def resolve_settings_updates(patch: SettingsPatch, *, exclude: set[str]) -> dict[str, Any]:
@@ -74,6 +116,8 @@ def resolve_settings_updates(patch: SettingsPatch, *, exclude: set[str]) -> dict
     explicit null is meaningful and must be applied rather than dropped.
     """
     updates = patch.model_dump(exclude_none=True, exclude=exclude)
+    # `filters` stays a plain dict of id lists here (JSON-storable);
+    # `apply_settings_updates` turns it into a `Filters` for the live Settings.
     if "bandwidth_bytes_per_second" in patch.model_fields_set and patch.bandwidth_bytes_per_second is None:
         updates["bandwidth_bytes_per_second"] = None
     return updates
@@ -100,6 +144,14 @@ def require_deletion_confirmation(patch: SettingsPatch, *, currently_enabled: bo
         )
 
 
+def _skipped_by_selection(services: Services) -> dict[str, int]:
+    by_reason = services.assets.counts_by_ineligible_reason()
+    return {
+        "not_selected": by_reason.get(NOT_SELECTED_REASON, 0) + by_reason.get("album_excluded", 0),
+        "tag_excluded": by_reason.get(TAG_EXCLUDED_REASON, 0),
+    }
+
+
 def status_snapshot(services: Services) -> dict[str, Any]:
     backfill_page = services.cursors.get(BACKFILL_CURSOR)
     return {
@@ -119,6 +171,8 @@ def status_snapshot(services: Services) -> dict[str, Any]:
         # history. These are the real events, already redacted on write by
         # the shared Redactor.
         "events": services.events.recent(8),
+        "skipped_by_selection": _skipped_by_selection(services),
+        "selection": filters_to_lists(services.settings.filters),
     }
 
 
@@ -166,6 +220,7 @@ def _settings_view(services: Services) -> dict:
         "deletions_enabled": services.settings.deletions_enabled,
         "worker_threads": services.settings.worker_threads,
         "bandwidth_bytes_per_second": services.settings.bandwidth_bytes_per_second,
+        "filters": filters_to_lists(services.settings.filters),
     }
 
 
@@ -225,6 +280,17 @@ def apply_settings_updates(updates: dict[str, Any], *, services: Services, regis
         stored.update(account_updates)
         services.settings_repo.set(SETTING_KEY, stored)
 
+    # `filters` is stored as id lists but lives on `Settings` as a `Filters`.
+    # `live_*` is what goes through `replace(Settings, ...)`; the dicts above
+    # are what was persisted.
+    filters_changed = False
+    live_account = dict(account_updates)
+    live_all = dict(updates)
+    if "filters" in account_updates:
+        new_filters = filters_from_lists(services.settings.filters, account_updates["filters"])
+        filters_changed = new_filters != services.settings.filters
+        live_account["filters"] = live_all["filters"] = new_filters
+
     if global_updates:
         stored_global = dict(registry.settings.get(SETTING_KEY) or {})
         stored_global.update(global_updates)
@@ -263,11 +329,20 @@ def apply_settings_updates(updates: dict[str, Any], *, services: Services, regis
                 rebuild_runtime(
                     account.services, settings=replace(account.services.settings, **global_updates)
                 )
-        rebuild_runtime(services, settings=replace(services.settings, **updates))
+        rebuild_runtime(services, settings=replace(services.settings, **live_all))
     elif global_updates:
         registry.apply_global_settings(global_updates)
     elif account_updates:
-        rebuild_runtime(services, settings=replace(services.settings, **account_updates))
+        rebuild_runtime(services, settings=replace(services.settings, **live_account))
+
+    if filters_changed:
+        # Every soft-ineligible decision was made under the old rules. Reopen
+        # them all once so the new rules apply on the next tick instead of
+        # waiting for the next sweep; synced rows are never touched. Then
+        # bring the Immich-side workflow filter in line (best effort -- the
+        # engine-side filter is what actually decides).
+        services.assets.reopen_soft_ineligible()
+        sync_workflows_safely(services)
 
 
 @router.put("/settings")
@@ -389,3 +464,47 @@ def delete_account(account_id: str, payload: AccountDelete, request: Request) ->
         raise HTTPException(status_code=422, detail=f'confirm_label must be exactly "{account.label}"')
     warning = registry.remove(account_id, delete_data=payload.delete_data)
     return {"removed": account_id, "warning": warning}
+
+
+def _immich_unavailable(detail: str, missing_permission: str | None = None) -> JSONResponse:
+    body: dict[str, Any] = {"detail": detail}
+    if missing_permission:
+        body["missing_permission"] = missing_permission
+    return JSONResponse(status_code=409, content=body)
+
+
+def _real_immich(services: Services) -> Any:
+    if services.immich is None or isinstance(services.immich, FakeImmichClient):
+        return None
+    return services.immich
+
+
+@router.get("/immich/albums")
+def immich_albums(request: Request):
+    """Albums for the selection picker. 409 (not an empty list) when Immich
+    cannot be asked, so the UI can say why instead of showing nothing."""
+    immich = _real_immich(request.state.services)
+    if immich is None:
+        return _immich_unavailable("Immich is not connected for this account yet.")
+    try:
+        albums = immich.list_albums()
+    except ImmichError as exc:
+        return _immich_unavailable(f"Could not read albums from Immich: {exc}")
+    return [{"id": a.id, "name": a.name, "asset_count": a.asset_count} for a in albums]
+
+
+@router.get("/immich/tags")
+def immich_tags(request: Request):
+    immich = _real_immich(request.state.services)
+    if immich is None:
+        return _immich_unavailable("Immich is not connected for this account yet.")
+    try:
+        granted = immich.key_permissions()
+        if "tag.read" not in granted and "all" not in granted:
+            return _immich_unavailable("The API key lacks the tag.read permission.", "tag.read")
+        tags = immich.list_tags()
+    except ImmichAuthError:
+        return _immich_unavailable("The API key lacks the tag.read permission.", "tag.read")
+    except ImmichError as exc:
+        return _immich_unavailable(f"Could not read tags from Immich: {exc}")
+    return sorted(({"id": t.id, "value": t.value} for t in tags), key=lambda t: t["value"].lower())

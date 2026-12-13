@@ -1,7 +1,8 @@
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
-from immich_gphotos.immich.protocol import AssetPage, ImmichAlbum
+from immich_gphotos.immich.protocol import AssetPage, ImmichAlbum, ImmichTag, WorkflowStep
 from immich_gphotos.models import Asset
 
 
@@ -17,6 +18,8 @@ class FakeImmichClient:
         version: tuple[int, int, int] = (3, 2, 2),
         method_keys: set[str] | None = None,
         taken_at: dict[str, str] | None = None,
+        tags: list[ImmichTag] | None = None,
+        tag_assets: dict[str, list[str]] | None = None,
     ) -> None:
         self.assets = assets or []
         self.contents = contents or {}
@@ -29,7 +32,11 @@ class FakeImmichClient:
         self.deleted_workflows: list[str] = []
         self.searches: list[dict] = []
         self.taken_at = taken_at or {}
+        self.tags = tags or []
+        self.tag_assets = tag_assets or {}
         self.album_asset_ids_calls: list[str] = []
+        self.tag_asset_ids_calls: list[str] = []
+        self.events: list[str] = []  # ordered create/delete log, for ordering tests
         self.taken_at_calls: list[str] = []
 
     def server_version(self) -> tuple[int, int, int]:
@@ -74,8 +81,33 @@ class FakeImmichClient:
         self.album_asset_ids_calls.append(album_id)
         return list(self.albums.get(album_id, []))
 
-    def create_workflow(self, *, name: str, url: str, header_name: str, header_value: str) -> str:
-        self.created_workflows.append({"name": name, "url": url, "header_name": header_name})
+    def list_tags(self) -> list[ImmichTag]:
+        return list(self.tags)
+
+    def tag_asset_ids(self, tag_id: str) -> list[str]:
+        self.tag_asset_ids_calls.append(tag_id)
+        return list(self.tag_assets.get(tag_id, []))
+
+    def create_workflow(
+        self,
+        *,
+        name: str,
+        url: str,
+        header_name: str,
+        header_value: str,
+        trigger: str = "AssetCreate",
+        filter_steps: Sequence[WorkflowStep] = (),
+    ) -> str:
+        self.created_workflows.append(
+            {
+                "name": name,
+                "url": url,
+                "header_name": header_name,
+                "trigger": trigger,
+                "filter_steps": list(filter_steps),
+            }
+        )
+        self.events.append(f"create:wf-{len(self.created_workflows)}")
         return f"wf-{len(self.created_workflows)}"
 
     def workflow_logs(self, workflow_id: str) -> list[dict]:
@@ -83,3 +115,4 @@ class FakeImmichClient:
 
     def delete_workflow(self, workflow_id: str) -> None:
         self.deleted_workflows.append(workflow_id)
+        self.events.append(f"delete:{workflow_id}")

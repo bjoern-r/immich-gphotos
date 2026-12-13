@@ -1,4 +1,5 @@
 import os
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -6,7 +7,14 @@ from typing import Any
 import httpx
 
 from immich_gphotos.checksum import normalize_checksum
-from immich_gphotos.immich.protocol import AssetPage, ImmichAlbum, ImmichAuthError, ImmichError
+from immich_gphotos.immich.protocol import (
+    AssetPage,
+    ImmichAlbum,
+    ImmichAuthError,
+    ImmichError,
+    ImmichTag,
+    WorkflowStep,
+)
 from immich_gphotos.models import Asset
 
 WEBHOOK_METHOD = "immich-plugin-core#webhook"
@@ -137,27 +145,13 @@ class HttpImmichClient:
             for a in self._request("GET", "/albums").json()
         ]
 
-    def album_asset_ids(self, album_id: str) -> list[str]:
-        """Every non-trashed asset in an Immich album.
-
-        Read through `/search/metadata`, not `GET /albums/{id}`. Immich's
-        `mapAlbum` does not put an `assets` array on the album detail
-        response -- it carries `assetCount` and nothing else -- so the
-        previous `data["assets"]` read resolved to `[]` for every album on
-        every server. Both callers fail silently on that: `AlbumMirror`
-        mirrored nothing to Google, and a `filters.album_allowlist` excluded
-        every asset, because an album that returns no ids is indistinguishable
-        from a legitimately empty one. No error was raised in either case.
-
-        `albumIds` is deprecated as of Immich 3.2.0 in favour of the new
-        `filter` object, but it is still served and is the only spelling that
-        also works on the v2 servers this project still supports (see
-        `setup.wizard`, which only requires >= 3.0 for workflows).
-        """
+    def _search_ids(self, filter_body: dict[str, Any]) -> list[str]:
+        """Every non-trashed asset id matching `filter_body`, paged through
+        `/search/metadata`."""
         ids: list[str] = []
         page: int | None = 1
         while page is not None:
-            body = {"albumIds": [album_id], "page": page, "size": ALBUM_PAGE_SIZE}
+            body = {**filter_body, "page": page, "size": ALBUM_PAGE_SIZE}
             data = self._request("POST", "/search/metadata", json=body).json()["assets"]
             ids.extend(item["id"] for item in data.get("items", []) if "id" in item)
             raw_next = data.get("nextPage")
@@ -168,25 +162,70 @@ class HttpImmichClient:
             page = next_page if next_page is not None and next_page > page else None
         return ids
 
-    def create_workflow(self, *, name: str, url: str, header_name: str, header_value: str) -> str:
-        body = {
-            "name": name,
-            "trigger": "AssetCreate",
-            "enabled": True,
-            "logging": True,
-            "steps": [
-                {
-                    "method": WEBHOOK_METHOD,
-                    "enabled": True,
-                    "config": {
-                        "url": url,
-                        "method": "POST",
-                        "headerName": header_name,
-                        "headerValue": header_value,
-                    },
-                }
-            ],
-        }
+    def album_asset_ids(self, album_id: str) -> list[str]:
+        """Every non-trashed asset in an Immich album.
+
+        Read through `/search/metadata`, not `GET /albums/{id}`. Immich's
+        `mapAlbum` does not put an `assets` array on the album detail
+        response -- it carries `assetCount` and nothing else -- so the
+        previous `data["assets"]` read resolved to `[]` for every album on
+        every server. Both callers fail silently on that: `AlbumMirror`
+        mirrored nothing to Google, and an album selection excluded
+        every asset, because an album that returns no ids is indistinguishable
+        from a legitimately empty one. No error was raised in either case.
+
+        `albumIds` is deprecated as of Immich 3.2.0 in favour of the new
+        `filter` object, but it is still served and is the only spelling that
+        also works on the v2 servers this project still supports (see
+        `setup.wizard`, which only requires >= 3.0 for workflows).
+        """
+        return self._search_ids({"albumIds": [album_id]})
+
+    def list_tags(self) -> list[ImmichTag]:
+        return [
+            ImmichTag(
+                id=t["id"],
+                name=t.get("name", ""),
+                value=t.get("value") or t.get("name", ""),
+                parent_id=t.get("parentId"),
+            )
+            for t in self._request("GET", "/tags").json()
+        ]
+
+    def tag_asset_ids(self, tag_id: str) -> list[str]:
+        """Every non-trashed asset carrying exactly this tag (callers expand
+        descendants themselves, see `sync.selection.expand_tag_ids`)."""
+        return self._search_ids({"tagIds": [tag_id]})
+
+    def create_workflow(
+        self,
+        *,
+        name: str,
+        url: str,
+        header_name: str,
+        header_value: str,
+        trigger: str = "AssetCreate",
+        filter_steps: Sequence[WorkflowStep] = (),
+    ) -> str:
+        """Create a workflow: any `filter_steps` first, then the webhook.
+
+        Filter steps only ever *reduce* webhook traffic; this service still
+        decides eligibility itself (see `sync.workflows`).
+        """
+        steps = [{"method": f.method, "enabled": True, "config": f.config} for f in filter_steps]
+        steps.append(
+            {
+                "method": WEBHOOK_METHOD,
+                "enabled": True,
+                "config": {
+                    "url": url,
+                    "method": "POST",
+                    "headerName": header_name,
+                    "headerValue": header_value,
+                },
+            }
+        )
+        body = {"name": name, "trigger": trigger, "enabled": True, "logging": True, "steps": steps}
         return self._request("POST", "/workflows", json=body).json()["id"]
 
     def workflow_logs(self, workflow_id: str) -> list[dict]:

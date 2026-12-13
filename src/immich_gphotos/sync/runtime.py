@@ -4,10 +4,10 @@ from dataclasses import dataclass
 
 from immich_gphotos.clock import Clock
 from immich_gphotos.config import Settings
-from immich_gphotos.immich.protocol import ImmichClient
 from immich_gphotos.models import StoredAsset
 from immich_gphotos.store.assets import AssetRepo
 from immich_gphotos.store.events import EventRepo
+from immich_gphotos.sync.selection import Selection, SelectionResolver
 from immich_gphotos.sync.throttle import transfer_allowed
 from immich_gphotos.sync.worker import Worker, WorkerResult
 
@@ -45,17 +45,18 @@ class Runtime:
         clock: Clock,
         events: EventRepo,
         *,
-        immich: ImmichClient,
+        resolver: SelectionResolver,
     ) -> None:
         self._assets = assets
         self._worker = worker
         self._settings = settings
         self._clock = clock
         self._events = events
-        # Only used to resolve `settings.filters.album_allowlist` (Immich
-        # album ids) to member asset ids, once per tick -- see
-        # `_album_allowlist_ids`. Every other step in a tick is local/DB-only.
-        self._immich = immich
+        # Resolves the upload selection (album/tag ids) to asset ids, once per
+        # tick that claims work and cached for ~60 s. Every other step in a
+        # tick is local/DB-only. Shared with the reconcile-time selection
+        # sweep (see `BackgroundLoops`) so both read the same cache.
+        self._resolver = resolver
         self._paused_reason: str | None = None
         # Lazy: only ever created if a wave with more than one asset actually
         # needs it (see _run_wave). worker_threads == 1 never creates this --
@@ -106,21 +107,21 @@ class Runtime:
         # after the claim -- not unconditionally up front. Every idle tick
         # (the common case: IDLE_SLEEP_SECONDS keeps this running roughly
         # every 2 seconds) previously paid one Immich call per allowed album
-        # for nothing. See `_album_allowlist_ids`.
-        album_allowlist_ids: frozenset[str] | None = None
+        # for nothing. See `SelectionResolver`, which also caches.
+        selection: Selection | None = None
         if claimed:
             try:
-                album_allowlist_ids = self._album_allowlist_ids()
+                selection = self._resolver.resolve()
             except Exception:
                 # claim_next already flipped these to UPLOADING via its one
                 # atomic UPDATE. A resolution failure here (an Immich call
-                # inside _album_allowlist_ids raising) must not strand them
+                # inside the resolver raising) must not strand them
                 # there until requeue_stale_uploading eventually notices --
                 # return them to PENDING first, exactly like the halt path
                 # below, then let the caller (BackgroundLoops.iterate, via
                 # _safely) record the failure. Re-raising rather than
                 # swallowing this also means no row is ever marked
-                # album_excluded against a partial or absent result.
+                # not_selected against a partial or absent result.
                 for stranded in claimed:
                     self._assets.requeue(stranded.asset.immich_id, self._clock.now())
                 raise
@@ -138,7 +139,7 @@ class Runtime:
         index = 0
         while index < len(claimed):
             wave = claimed[index : index + pool_size]
-            results = self._run_wave(wave, window_open, album_allowlist_ids)
+            results = self._run_wave(wave, window_open, selection)
             processed += len(wave)
             deferred += sum(1 for result in results if result.deferred)
 
@@ -182,7 +183,7 @@ class Runtime:
         self,
         wave: list[StoredAsset],
         window_open: bool,
-        album_allowlist_ids: frozenset[str] | None,
+        selection: Selection | None,
     ) -> list[WorkerResult]:
         """Process one wave of up to `worker_threads` assets.
 
@@ -211,9 +212,7 @@ class Runtime:
         """
         if len(wave) <= 1 or self._closing.is_set():
             return [
-                self._worker.process(
-                    stored, transfer_allowed=window_open, album_allowlist_ids=album_allowlist_ids
-                )
+                self._worker.process(stored, transfer_allowed=window_open, selection=selection)
                 for stored in wave
             ]
         executor = self._executor()
@@ -225,7 +224,7 @@ class Runtime:
                         self._worker.process,
                         stored,
                         transfer_allowed=window_open,
-                        album_allowlist_ids=album_allowlist_ids,
+                        selection=selection,
                     )
                 )
             except RuntimeError:
@@ -240,7 +239,7 @@ class Runtime:
                     self._worker.process(
                         remaining,
                         transfer_allowed=window_open,
-                        album_allowlist_ids=album_allowlist_ids,
+                        selection=selection,
                     )
                     for remaining in wave[i:]
                 )
@@ -279,36 +278,3 @@ class Runtime:
         self._closing.set()
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=False)
-
-    def _album_allowlist_ids(self) -> frozenset[str] | None:
-        """Resolve `filters.album_allowlist` (Immich album ids) to the set of
-        member asset ids, fresh for whichever tick calls this.
-
-        None means the filter is off (no allowlist configured) -- the common
-        case -- and skips the Immich calls entirely. `tick` only calls this
-        at all when that tick actually claimed something (claim_next
-        returned a non-empty batch): with IDLE_SLEEP_SECONDS driving a tick
-        roughly every 2 seconds, calling this unconditionally cost one
-        Immich request per configured album for nearly every tick, almost
-        all of which claimed nothing and threw the result away unused.
-
-        Recomputing this fresh rather than caching it for the runtime's
-        lifetime is necessary but not sufficient on its own for "an asset
-        added to (or removed from) an allowed album shows up correctly the
-        next time it is claimed": a non-member is marked ineligible with
-        `ALBUM_EXCLUDED_REASON` via `check_eligibility`, and `claim_next`
-        only ever claims PENDING rows. Recomputing this every time does
-        nothing for a row stuck in INELIGIBLE. What actually makes re-
-        evaluation happen is that `store.assets.AssetRepo.upsert_pending`
-        treats `ALBUM_EXCLUDED_REASON` as non-terminal and reopens such a
-        row back to PENDING -- so the next webhook or reconciler pass that
-        touches it puts it back in front of a `claim_next` call, which is
-        what this fresh resolution then actually gets to act on.
-        """
-        allowlist = self._settings.filters.album_allowlist
-        if not allowlist:
-            return None
-        ids: set[str] = set()
-        for album_id in allowlist:
-            ids.update(self._immich.album_asset_ids(album_id))
-        return frozenset(ids)

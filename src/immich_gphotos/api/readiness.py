@@ -21,7 +21,7 @@ from immich_gphotos.storage_keys import (
     GOOGLE_AUTH_KEY,
     IMMICH_KEY_KEY,
     IMMICH_URL_KEY,
-    WORKFLOW_ID_KEY,
+    read_workflow_ids,
 )
 from immich_gphotos.sync.backfill import BACKFILL_CURSOR
 
@@ -99,7 +99,7 @@ def _google_check(services: Services) -> Check:
 
 
 def _delivery_check(services: Services) -> Check:
-    if services.settings_repo.get(WORKFLOW_ID_KEY):
+    if read_workflow_ids(services.settings_repo):
         return Check("delivery", "Delivery", "ok", "Immich pushes new assets across as they land.")
     return Check(
         "delivery",

@@ -206,7 +206,7 @@ def test_remove_never_calls_google(tmp_path):
 def test_remove_reports_a_workflow_that_could_not_be_deleted(tmp_path):
     registry = AccountRegistry(tmp_path, env={})
     account = registry.create("Mum")
-    account.services.workflow_id = "wf-1"
+    account.services.workflow_ids = ["wf-1"]
 
     class Broken:
         def delete_workflow(self, workflow_id):
@@ -223,7 +223,7 @@ def test_remove_deletes_the_workflow_in_immich_when_it_can(tmp_path):
     the right workflow id, and a clean deletion reports no warning at all."""
     registry = AccountRegistry(tmp_path, env={})
     account = registry.create("Mum")
-    account.services.workflow_id = "wf-1"
+    account.services.workflow_ids = ["wf-1"]
     fake_immich = account.services.immich  # FakeImmichClient: no Immich URL/key stored yet
 
     warning = registry.remove(account.id, delete_data=False)
@@ -241,7 +241,7 @@ def test_remove_reports_a_missing_workflow_client_rather_than_silently_skipping(
     than swallowed."""
     registry = AccountRegistry(tmp_path, env={})
     account = registry.create("Mum")
-    account.services.workflow_id = "wf-1"
+    account.services.workflow_ids = ["wf-1"]
     account.services.immich = object()  # no delete_workflow at all
 
     warning = registry.remove(account.id, delete_data=False)
@@ -308,7 +308,7 @@ def test_remove_reports_both_a_workflow_and_a_close_failure_without_losing_eithe
     see both -- one must not silently overwrite the other."""
     registry = AccountRegistry(tmp_path, env={})
     account = registry.create("Mum")
-    account.services.workflow_id = "wf-1"
+    account.services.workflow_ids = ["wf-1"]
 
     class Broken:
         def delete_workflow(self, workflow_id):
@@ -475,7 +475,7 @@ def test_remove_reports_both_a_workflow_failure_and_an_undeleted_directory(tmp_p
     must not overwrite a workflow that could not be deleted either."""
     registry = AccountRegistry(tmp_path, env={})
     account = registry.create("Mum")
-    account.services.workflow_id = "wf-1"
+    account.services.workflow_ids = ["wf-1"]
     account.services.immich = object()  # no delete_workflow -> warns
 
     class NeverStops:
