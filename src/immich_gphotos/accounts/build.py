@@ -27,6 +27,8 @@ from immich_gphotos.config import (
     MAX_WORKER_THREADS,
     MIN_BANDWIDTH_BYTES_PER_SECOND,
     MIN_WORKER_THREADS,
+    AlbumRule,
+    AlbumRules,
     Quality,
     Settings,
 )
@@ -51,6 +53,7 @@ from immich_gphotos.store.assets import AssetRepo
 from immich_gphotos.store.db import connect
 from immich_gphotos.store.events import EventRepo
 from immich_gphotos.store.kv import CursorRepo, SettingRepo
+from immich_gphotos.store.routing import RoutingRepo
 from immich_gphotos.sync.loops import STALE_UPLOAD_AGE, LoopsHandle
 from immich_gphotos.sync.throttle import TokenBucket
 
@@ -68,6 +71,7 @@ _SETTINGS_KEYS = (
     "worker_threads",
     "bandwidth_bytes_per_second",
     "filters",
+    "album_rules",
 )
 
 _FILTER_FIELDS = ("album_allowlist", "tag_allowlist", "excluded_tags")
@@ -102,6 +106,8 @@ def _validated(key: str, value: object) -> object | None:
         return None
     if key == "filters":
         return _validated_filters(value)
+    if key == "album_rules":
+        return validated_album_rules(value)
     return None
 
 
@@ -128,6 +134,79 @@ def _validated_filters(value: object) -> dict[str, frozenset[str] | None] | None
             continue
         out[name] = ids if (ids or name == "excluded_tags") else None
     return out or None
+
+
+def _validated_rule(raw: object) -> AlbumRule | None:
+    if not isinstance(raw, dict):
+        return None
+    rule_id, name, target = raw.get("id"), raw.get("name"), raw.get("target")
+    if not (isinstance(rule_id, str) and rule_id and isinstance(target, str) and target):
+        return None
+    albums = _id_list(raw.get("immich_album_ids", []))
+    tags = _id_list(raw.get("tag_ids", []))
+    if albums is None or tags is None or not (albums or tags):
+        return None
+    enabled = raw.get("enabled", True)
+    combine = raw.get("combine", "any")
+    return AlbumRule(
+        id=rule_id,
+        name=name if isinstance(name, str) else "",
+        target=target,
+        enabled=enabled if isinstance(enabled, bool) else True,
+        immich_album_ids=albums,
+        tag_ids=tags,
+        combine="all" if combine == "all" else "any",
+    )
+
+
+def validated_album_rules(value: object) -> AlbumRules | None:
+    """A stored `album_rules` value as `AlbumRules`, else None (malformed).
+
+    Defensive like every other settings key: a hand-edited row must never make
+    the container unstartable. A malformed *rule* is dropped on its own (one bad
+    entry must not discard the rest, and silently keeping a rule with a bad
+    target would route photos somewhere unintended); duplicate rule ids keep the
+    first.
+    """
+    if not isinstance(value, dict):
+        return None
+    mirror = value.get("mirror_immich_albums", False)
+    default = value.get("default_target")
+    raw_rules = value.get("rules", [])
+    if not isinstance(mirror, bool) or not isinstance(raw_rules, list):
+        return None
+    rules: list[AlbumRule] = []
+    seen: set[str] = set()
+    for raw in raw_rules:
+        rule = _validated_rule(raw)
+        if rule is not None and rule.id not in seen:
+            seen.add(rule.id)
+            rules.append(rule)
+    return AlbumRules(
+        mirror_immich_albums=mirror,
+        default_target=default if isinstance(default, str) and default else None,
+        rules=tuple(rules),
+    )
+
+
+def album_rules_to_json(rules: AlbumRules) -> dict:
+    """The storable/API shape of `AlbumRules` (what `validated_album_rules` reads)."""
+    return {
+        "mirror_immich_albums": rules.mirror_immich_albums,
+        "default_target": rules.default_target,
+        "rules": [
+            {
+                "id": r.id,
+                "name": r.name,
+                "enabled": r.enabled,
+                "immich_album_ids": sorted(r.immich_album_ids),
+                "tag_ids": sorted(r.tag_ids),
+                "combine": r.combine,
+                "target": r.target,
+            }
+            for r in rules.rules
+        ],
+    }
 
 
 def _merged_settings(immich_url: str, stored: object, stored_global: object = None) -> Settings:
@@ -180,6 +259,16 @@ def _merged_settings(immich_url: str, stored: object, stored_global: object = No
                 overrides[key] = validated
 
     defaults = Settings(immich_url=immich_url)
+    # Migration: a row without `album_rules` keeps the old meaning of
+    # `albums_enabled` as "the mirror rule is on". Once `album_rules` exists it
+    # is the truth and `albums_enabled` is derived from it, so the two never
+    # disagree on the live Settings.
+    rules = overrides.get("album_rules")
+    if rules is None:
+        mirror = bool(overrides.get("albums_enabled", defaults.albums_enabled))
+        overrides["album_rules"] = AlbumRules(mirror_immich_albums=mirror)
+    else:
+        overrides["albums_enabled"] = rules.mirror_immich_albums
     filter_overrides = overrides.pop("filters", None)
     if filter_overrides:
         # Only the selection fields; the other `Filters` knobs keep defaults.
@@ -248,6 +337,7 @@ def build_account_services(
 
     assets = AssetRepo(conn, clock, redactor=redactor)
     albums = AlbumRepo(conn)
+    routing = RoutingRepo(conn)
     cursors = CursorRepo(conn)
     events = EventRepo(conn, clock, redactor=redactor)
 
@@ -276,6 +366,7 @@ def build_account_services(
         allow_direct=allow_direct,
         bandwidth=bandwidth,
         gate=gate,
+        routing=routing,
     )
 
     workflow_ids = read_workflow_ids(settings_repo)
@@ -300,6 +391,7 @@ def build_account_services(
         bandwidth=bandwidth,
         gate=gate,
         conn=conn,
+        routing=routing,
     )
     loops_handle = LoopsHandle(loops)
     services.loops_handle = loops_handle

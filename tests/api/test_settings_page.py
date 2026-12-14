@@ -39,13 +39,11 @@ def test_settings_groups_fields_by_account_scope(http):
     assert this_account < all_accounts
 
     quality = body.index('name="quality"')
-    albums = body.index('name="albums_enabled"')
     deletions = body.index('name="deletions_enabled"')
     worker_threads = body.index('name="worker_threads"')
     bandwidth = body.index('name="bandwidth_bytes_per_second"')
 
     assert this_account < quality < all_accounts
-    assert this_account < albums < all_accounts
     assert this_account < deletions < all_accounts
     assert all_accounts < worker_threads
     assert all_accounts < bandwidth
@@ -112,3 +110,10 @@ def test_settings_renders_the_upload_selection_fieldset_per_account(http):
     assert body.index("This account") < body.index('id="selection"') < body.index("All accounts")
     assert "igp.selection.mount" in body
     assert "filters: selection.value()" in body
+
+
+def test_settings_and_wizard_no_longer_offer_a_sync_albums_checkbox(http):
+    for path in ("/settings", "/wizard"):
+        body = http.get(path).text
+        assert 'name="albums_enabled"' not in body
+        assert 'href="/albums"' in body

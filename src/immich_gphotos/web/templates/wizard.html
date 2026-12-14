@@ -154,7 +154,8 @@
             <option value="quota">Quota-friendly</option>
           </select>
         </div>
-        <label><input type="checkbox" name="albums_enabled" checked> Sync albums</label>
+        <p class="field__hint">Albums: every Immich album is mirrored into Google Photos by default. Pick
+          other target albums or rules on the <a href="/albums">Albums</a> page afterwards.</p>
         <label><input type="checkbox" name="deletions_enabled"> Propagate deletions</label>
         <p class="field__hint">When enabled, deleting an item in Immich moves the matching item in
           Google Photos to trash, where it stays recoverable for 60 days.</p>
@@ -383,7 +384,6 @@ document.addEventListener("DOMContentLoaded", () => {
     if (selection.validate()) return;
     const body = {
       quality: form.quality.value,
-      albums_enabled: form.albums_enabled.checked,
       deletions_enabled: form.deletions_enabled.checked,
       // No worker_threads / bandwidth_bytes_per_second: see the comment on the
       // options panel above. Sending bandwidth_bytes_per_second: null here was

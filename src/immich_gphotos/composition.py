@@ -34,6 +34,8 @@ from immich_gphotos.store.albums import AlbumRepo
 from immich_gphotos.store.assets import AssetRepo
 from immich_gphotos.store.events import EventRepo
 from immich_gphotos.store.kv import CursorRepo
+from immich_gphotos.store.routing import RoutingRepo
+from immich_gphotos.sync.album_rules import AlbumRouter
 from immich_gphotos.sync.albums import AlbumMirror
 from immich_gphotos.sync.backfill import BackfillJob
 from immich_gphotos.sync.bytes import ByteResolver
@@ -109,6 +111,7 @@ def build_runtime_graph(
     allow_direct: bool,
     bandwidth: TokenBucket | None = None,
     gate: AbstractContextManager[Any] | None = None,
+    routing: RoutingRepo | None = None,
 ) -> tuple[Runtime, BackfillJob, BackgroundLoops]:
     """Construct one fresh copy of everything that closes over clients/settings.
 
@@ -152,6 +155,11 @@ def build_runtime_graph(
         events=events,
         assets=assets,
         resolver=resolver,
+        album_router=(
+            AlbumRouter(immich, gphotos, routing, assets, cursors, events, settings, clock)
+            if routing is not None
+            else None
+        ),
     )
     return runtime, backfill, loops
 
@@ -210,6 +218,7 @@ def rebuild_runtime(
         allow_direct=services.allow_direct,
         bandwidth=services.bandwidth,
         gate=services.gate,
+        routing=services.routing,
     )
 
     # A fresh Runtime/BackgroundLoops otherwise starts unpaused, so any

@@ -330,6 +330,15 @@ class AssetRepo:
             ).fetchone()
         return row["media_key"] if row else None
 
+    def synced_media_keys(self) -> dict[str, str]:
+        """`{immich_id: media_key}` for every synced asset Google has a key for."""
+        with self._conn.lock:
+            rows = self._conn.execute(
+                "SELECT immich_id, media_key FROM asset WHERE state = ? AND media_key IS NOT NULL",
+                (AssetState.SYNCED.value,),
+            ).fetchall()
+        return {r["immich_id"]: r["media_key"] for r in rows}
+
     def synced_count(self) -> int:
         with self._conn.lock:
             row = self._conn.execute(

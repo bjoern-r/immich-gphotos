@@ -23,7 +23,7 @@ It exists for one situation in particular: you've moved to Immich, you're happy 
 - ⚡ **It won't re-upload your library.** Immich stores a SHA-1 checksum of every original, and that is exactly what Google Photos deduplicates on. Before moving a single byte it asks Google "do you already have this?" For most people — whose phone was uploading to Google long before they found Immich — the answer is usually yes, and the backfill costs almost no bandwidth.
 - 🛟 **It notices what the webhook missed.** Immich's webhooks are fire-and-forget and never retried. A reconciler re-reads everything Immich changed since its last *complete* pass, so an asset created while the container was down still gets backed up. Nothing is ever known only by a webhook.
 - 🖼️ **Motion photos stay motion photos.** Immich splits the video out of a motion photo into a separate hidden asset and leaves the original JPEG untouched. This uploads that original with its motion payload intact, and skips the extracted clip — so you don't end up with stray one-second videos in your timeline.
-- 🗂️ **Albums come along.** Immich albums are recreated in Google Photos and kept in step, including splitting anything past Google's 20,000-item album limit.
+- 🗂️ **You choose where photos land.** Set a default Google album and rules that file photos by Immich album or tag — including into shared albums someone else owns — or mirror every Immich album, splitting anything past Google's 20,000-item limit. See [Album rules](#album-rules).
 - 🧯 **Deletions are opt-in and hard to trigger by accident.** Off by default, behind a typed confirmation, and guarded by a limit that refuses any pass which would trash more than 10% of your library. That's the switch you'll want if you ever restore Immich from an old backup.
 - 🔑 **Credentials never go in your compose file.** You enter them once in a wizard that checks them against the real APIs before storing anything, and they're redacted everywhere they could otherwise surface — logs, events, error messages.
 
@@ -153,7 +153,7 @@ Add one from **Accounts** in the nav: give it a label and you're dropped straigh
 
 Every account gets its own webhook URL, `http://<host>:8080/hooks/immich/<account id>`. The wizard's Workflow step fills in the right one automatically for whichever account you're currently setting up, so you never have to look up or copy an id by hand.
 
-The switcher in the nav picks which account you're looking at; Settings, Failures and Diagnostics all follow it. Quality, album sync and deletions are per account — each library keeps its own choice. Worker threads and the bandwidth cap are global instead: one uplink and one machine are shared by every account on the install, so changing either from any account's Settings page changes it for all of them.
+The switcher in the nav picks which account you're looking at; Settings, Failures and Diagnostics all follow it. Quality, album rules and deletions are per account — each library keeps its own choice. Worker threads and the bandwidth cap are global instead: one uplink and one machine are shared by every account on the install, so changing either from any account's Settings page changes it for all of them.
 
 To remove an account, use **Remove…** on the Accounts page and type its label back to confirm. This stops its backups and forgets its queue; it never deletes anything from Google Photos. It also tries to delete the account's workflow inside Immich, but that part is best effort — if Immich is unreachable or the API key is already dead, the removal still completes and the page tells you to delete the workflow by hand instead (left alone, it keeps posting into a webhook nothing answers anymore). A separate checkbox lets you also delete the account's data on disk; leave it unchecked to keep the database around.
 
@@ -176,7 +176,7 @@ Per-account encryption at rest isn't offered, and it isn't a gap the project int
 | Setting | What it does |
 |---|---|
 | **Quality** | Original quality without touching your storage quota (the default), Storage Saver, or counted against quota. |
-| **Albums** | Mirror Immich albums into Google Photos. |
+| **Albums** | Where synced photos are filed in Google Photos. Has its own page — see [Album rules](#album-rules). |
 | **Deletions** | Propagate deletions to Google's trash. Off by default — see below. |
 | **Worker threads** | How many uploads run concurrently. Shared by every account — see [Multiple accounts](#multiple-accounts). |
 | **Bandwidth cap** | Upload throughput limit for metered or shared connections. Leave blank for no limit. Shapes long-run average throughput, not the instantaneous rate — see below. Shared by every account — see [Multiple accounts](#multiple-accounts). |
@@ -265,6 +265,20 @@ Immich REST <──── reconciler (every 15m) ──────┤
 
 The asset table *is* the work queue, so there's no second store to drift out of sync with it. Workers claim rows atomically, and every step is idempotent — a crash anywhere is recovered by simply running that asset again.
 
+## Album rules
+
+The **Albums** page (per account) decides which Google Photos albums your *already synced* photos are filed into. It never decides what is uploaded — that is the [upload selection](#settings).
+
+- **Mirror every Immich album** — the original behaviour: each Immich album is recreated as a Google album owned by this account, with `(2)`, `(3)` overflow albums past Google's 20,000-item limit. New installs and upgraded accounts that had *Sync albums* on start with this switched on.
+- **Default album** — receives synced photos that no enabled rule matched.
+- **Rules** — each names Immich albums and/or tags (a child tag counts as its parent) and one Google album. With both albums and tags set, a rule matches photos in the albums **or** the tags, or **and**, as you choose. A photo is filed into **every** album whose rule matches. Rules run on each reconcile pass and also apply to photos that are already synced.
+- **Targets** are picked from the albums Google lists for the account, including shared albums you joined, marked *Owned* or *Shared with you*. Use **Refresh from Google** after creating or joining an album.
+- **Never removed.** Changing or deleting a rule, or removing a photo from an Immich album, does not take anything out of a Google album.
+- **Album full.** An album you own that reaches 20,000 items gets a `Title (2)` sibling. A shared album someone else owns cannot grow one: the rule shows *Album full* and stops adding until you pick another target.
+- **Errors stay local.** If one target refuses (for example the album owner removed your right to add photos), that rule shows the error and backs off; other rules and uploads carry on. Authentication or quota problems still pause the account, as for uploads.
+
+Limits of what Google's mobile API gives us: shared albums are only addressable once they appear in the account's own album list. A share you have received but not yet opened in the Google Photos app can show up only as a bare share link, which cannot be added to; add it to your library in the app and refresh.
+
 ## What has actually been verified
 
 Tested end to end against a real Immich 3.2.2 instance and a real Google Photos account:
@@ -274,6 +288,10 @@ Tested end to end against a real Immich 3.2.2 instance and a real Google Photos 
 - ✅ A hash Google already holds is recognised without uploading anything.
 - ✅ Upload, dedup lookup and trash all work through the real API.
 - ✅ Motion photos: with real Pixel and Samsung samples, Immich extracts the video into a hidden asset, leaves the original JPEG byte-identical, and the eligibility rule uploads the still while skipping the clip.
+
+- ✅ Album routing, checked with two real accounts: the library sync lists owned albums and albums joined from others (marked by `d["2"]["20"]`), and `add_media_to_album` with the album's media key adds a photo to a shared album owned by someone else. The numeric album id and a share-link key are rejected (HTTP 404).
+
+**Not verified:** the error Google returns when a contributor right is revoked (a 403 is assumed and handled as *no permission*), the item limit of shared albums (assumed 20,000), and whether a share that appears only as a link in the sync moves into the album list after you add it in the app.
 
 **Not verified:** whether Google renders those uploaded motion photos as motion photos. The bytes go up intact, which is what matters mechanically, but nobody has confirmed the result in a real account — so this says so rather than implying more.
 

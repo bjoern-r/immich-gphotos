@@ -60,6 +60,11 @@ def settings_page(request: Request):
     return _render("settings.html", request)
 
 
+@router.get("/albums")
+def albums_page(request: Request):
+    return _render("albums.html", request)
+
+
 @router.get("/diagnostics")
 def diagnostics_page(request: Request):
     services = request.state.services

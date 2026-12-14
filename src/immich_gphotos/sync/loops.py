@@ -6,6 +6,7 @@ from typing import Any
 
 from immich_gphotos.clock import Clock
 from immich_gphotos.config import Settings
+from immich_gphotos.gphotos.protocol import GPhotosError
 from immich_gphotos.store.events import EventRepo
 
 IDLE_SLEEP_SECONDS = 2.0
@@ -34,6 +35,7 @@ class BackgroundLoops:
         events: EventRepo,
         assets=None,  # noqa: ANN001 - AssetRepo; only needed for the periodic stale-upload sweep
         resolver=None,  # noqa: ANN001 - SelectionResolver; only needed for the selection sweep
+        album_router=None,  # noqa: ANN001 - AlbumRouter; None when no routing store is wired
     ) -> None:
         self._runtime = runtime
         self._reconciler = reconciler
@@ -45,6 +47,7 @@ class BackgroundLoops:
         self._events = events
         self._assets = assets
         self._resolver = resolver
+        self._album_router = album_router
         self._next_reconcile: datetime | None = None
         self._paused_at: datetime | None = None
 
@@ -90,8 +93,11 @@ class BackgroundLoops:
             self._next_reconcile = now + self._settings.reconcile_interval
             ran["reconciled"] = True
 
-            if self._settings.albums_enabled:
+            rules = self._settings.album_rules
+            if rules.mirror_immich_albums:
                 self._safely("album sync", self._album_mirror.sync_once)
+            if self._album_router is not None and rules.routing_active:
+                self._safely("album rules", self._route_albums)
 
             if self._settings.deletions_enabled:
                 self._sweep_deletions()
@@ -100,6 +106,15 @@ class BackgroundLoops:
             self._safely("backfill", self._backfill.run_slice)
 
         return ran
+
+    def _route_albums(self) -> None:
+        """Run the album rules; a halting Google error pauses transfers like an upload would."""
+        try:
+            self._album_router.sync_once()
+        except GPhotosError as exc:
+            if exc.error_class.halts_transfer():
+                self._runtime.pause(f"{exc.error_class.value}: {exc}")
+            raise
 
     def _sweep_selection(self) -> None:
         """Reopen soft-ineligible rows the current selection now admits.

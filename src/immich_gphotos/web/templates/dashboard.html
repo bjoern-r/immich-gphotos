@@ -20,6 +20,8 @@
     </dl>
     <p class="selection-summary"><span id="selection-summary">Selected: everything</span>
       &middot; <a href="/settings">Change</a></p>
+    <p class="selection-summary"><span id="albums-summary">Albums: mirror every Immich album</span>
+      &middot; <a href="/albums">Change</a></p>
     <div class="meter" id="backfill-meter" hidden>
       <div class="meter__bar"><span class="meter__fill" id="backfill-fill"></span></div>
       <p class="meter__label num" id="backfill-status">Not running</p>
@@ -93,6 +95,17 @@ document.addEventListener("DOMContentLoaded", function () {
     var text = "Selected: " + (parts.length ? parts.join(", ") : "everything");
     if (excluded) text += " \u00b7 " + plural(excluded, "excluded tag");
     document.getElementById("selection-summary").textContent = text;
+  }
+
+  function renderAlbums(data) {
+    var a = data.albums || {};
+    var parts = [];
+    if (a.mirror) parts.push("mirror every Immich album");
+    if (a.rules) parts.push(plural(a.rules, "rule"));
+    if (a.default) parts.push("default album");
+    var text = "Albums: " + (parts.length ? parts.join(", ") : "none");
+    if (a.errors) text += " \u00b7 " + plural(a.errors, "rule") + " in error";
+    document.getElementById("albums-summary").textContent = text;
   }
 
   function renderHero(data) {
@@ -185,6 +198,7 @@ document.addEventListener("DOMContentLoaded", function () {
     renderCounters(data.counts || {});
     renderHero(data);
     renderSelection(data);
+    renderAlbums(data);
     renderBackfill(data.backfill);
     renderActivity(data.events);
     renderDirectReads(data.direct_reads_enabled);

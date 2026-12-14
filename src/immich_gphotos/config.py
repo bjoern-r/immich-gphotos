@@ -49,6 +49,44 @@ class Filters:
 
 
 @dataclass(frozen=True)
+class AlbumRule:
+    """Send synced assets that match to one Google album.
+
+    `immich_album_ids` / `tag_ids` are Immich ids; `target` is the Google album
+    media key (the only identifier Google accepts for adds). With both sets
+    filled, `combine` says whether an asset needs either match ("any") or both
+    ("all"). Rules never remove anything from a Google album.
+    """
+
+    id: str
+    name: str
+    target: str
+    enabled: bool = True
+    immich_album_ids: frozenset[str] = frozenset()
+    tag_ids: frozenset[str] = frozenset()
+    combine: Literal["any", "all"] = "any"
+
+
+@dataclass(frozen=True)
+class AlbumRules:
+    """Where synced assets are filed in Google Photos (per account).
+
+    `mirror_immich_albums` is the old `albums_enabled` behaviour (every Immich
+    album recreated 1:1, still run by `sync.albums.AlbumMirror`). An asset goes
+    into every album whose rule matches; `default_target` only receives assets
+    no enabled custom rule matched.
+    """
+
+    mirror_immich_albums: bool = False
+    default_target: str | None = None
+    rules: tuple[AlbumRule, ...] = ()
+
+    @property
+    def routing_active(self) -> bool:
+        return bool(self.default_target) or any(r.enabled for r in self.rules)
+
+
+@dataclass(frozen=True)
 class RetryPolicy:
     base_seconds: int = 30
     factor: float = 2.0
@@ -79,7 +117,10 @@ class Settings:
     reconcile_interval: timedelta = timedelta(minutes=15)
     reconcile_page_size: int = 1000
     reconcile_overlap: timedelta = timedelta(minutes=5)
+    # Legacy flag: kept only so old rows stay readable. `album_rules.mirror_immich_albums`
+    # is what the loops consult (see `accounts.build._merged_settings` for the migration).
     albums_enabled: bool = True
+    album_rules: AlbumRules = field(default_factory=lambda: AlbumRules(mirror_immich_albums=True))
     deletions_enabled: bool = False
     window: Window | None = None
     bandwidth_bytes_per_second: int | None = None

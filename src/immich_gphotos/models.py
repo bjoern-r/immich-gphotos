@@ -54,6 +54,11 @@ class ErrorClass(StrEnum):
     UNSUPPORTED_MEDIA = "unsupported_media"
     AUTH_INVALID = "auth_invalid"
     QUOTA_EXHAUSTED = "quota_exhausted"
+    # Adding to an album failed because of the album, not the account: 403 means
+    # the contributor right is gone, 404 that the album no longer exists for us.
+    # Neither may halt uploads (the plain 403 text would otherwise match the auth markers).
+    NO_PERMISSION = "no_permission"
+    ALBUM_NOT_FOUND = "album_not_found"
     UNKNOWN = "unknown"
 
     def halts_transfer(self) -> bool:

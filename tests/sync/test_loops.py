@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 
 from immich_gphotos.clock import FakeClock
-from immich_gphotos.config import Settings
+from immich_gphotos.config import AlbumRule, AlbumRules, Settings
 from immich_gphotos.store.db import connect
 from immich_gphotos.store.events import EventRepo
 from immich_gphotos.sync.loops import BackgroundLoops
@@ -96,15 +96,49 @@ def test_backfill_slices_only_while_running(rig):
     assert "run_slice" in busy._backfill.calls
 
 
-def test_albums_are_mirrored_only_when_enabled(rig):
+def test_albums_are_mirrored_only_when_the_mirror_rule_is_on(rig):
     clock, events = rig
-    off = loops(clock, events, Settings(albums_enabled=False))
+    off = loops(clock, events, Settings(album_rules=AlbumRules(mirror_immich_albums=False)))
     off.iterate()
     assert off._album_mirror.calls == []
 
-    on = loops(clock, events, Settings(albums_enabled=True))
+    on = loops(clock, events, Settings(album_rules=AlbumRules(mirror_immich_albums=True)))
     on.iterate()
     assert "sync_once" in on._album_mirror.calls
+
+
+def test_album_router_runs_on_the_reconcile_cadence_only_when_rules_exist(rig):
+    clock, events = rig
+    rule = AlbumRule("r1", "r", "gp-1", immich_album_ids=frozenset({"alb"}))
+    quiet = loops(clock, events, Settings(album_rules=AlbumRules()))
+    quiet._album_router = Spy()
+    quiet.iterate()
+    assert quiet._album_router.calls == []
+
+    active = loops(clock, events, Settings(album_rules=AlbumRules(rules=(rule,))))
+    active._album_router = Spy()
+    active.iterate()
+    assert active._album_router.calls == ["sync_once"]
+    active.iterate()  # not due again until the reconcile interval has passed
+    assert active._album_router.calls == ["sync_once"]
+
+
+def test_a_halting_router_error_pauses_the_runtime(rig):
+    from immich_gphotos.gphotos.protocol import GPhotosError
+    from immich_gphotos.models import ErrorClass
+
+    clock, events = rig
+    rule = AlbumRule("r1", "r", "gp-1", immich_album_ids=frozenset({"alb"}))
+    active = loops(clock, events, Settings(album_rules=AlbumRules(rules=(rule,))))
+
+    class Boom:
+        def sync_once(self):
+            raise GPhotosError("denied", ErrorClass.AUTH_INVALID)
+
+    active._album_router = Boom()
+    active._runtime.pause = lambda reason: active._runtime.calls.append(("pause", reason))
+    active.iterate()
+    assert any(c[0] == "pause" for c in active._runtime.calls if isinstance(c, tuple))
 
 
 def test_deletion_sweep_runs_only_when_enabled(rig):

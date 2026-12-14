@@ -8,6 +8,7 @@ from immich_gphotos.store.albums import AlbumRepo
 from immich_gphotos.store.assets import AssetRepo
 from immich_gphotos.store.events import EventRepo
 from immich_gphotos.store.kv import CursorRepo, SettingRepo
+from immich_gphotos.store.routing import RoutingRepo
 
 
 @dataclass
@@ -62,3 +63,6 @@ class Services:
     # files still open. `None` for a hand-assembled `Services` in tests, which
     # is why `remove` treats it as optional.
     conn: Any = None  # sqlite3.Connection
+    # Album routing store (cached Google albums, placements). Optional so a
+    # hand-assembled `Services` in older tests needs no change.
+    routing: RoutingRepo | None = None

@@ -50,6 +50,32 @@ CREATE TABLE IF NOT EXISTS album_member (
   state           TEXT NOT NULL,
   PRIMARY KEY (immich_album_id, immich_asset_id)
 );
+-- Google's album list, cached so the UI never waits on a library walk.
+CREATE TABLE IF NOT EXISTS google_album (
+  media_key  TEXT PRIMARY KEY,
+  title      TEXT NOT NULL,
+  item_count INTEGER NOT NULL DEFAULT 0,
+  owned      INTEGER NOT NULL,
+  shared     INTEGER NOT NULL,
+  seen_at    TEXT NOT NULL
+);
+-- Which asset the album rules already filed into which Google album, whichever
+-- rule did it, so two rules sharing a target never add an asset twice.
+CREATE TABLE IF NOT EXISTS album_placement (
+  gp_album_key    TEXT NOT NULL,
+  immich_asset_id TEXT NOT NULL,
+  rule_id         TEXT NOT NULL,
+  added_at        TEXT NOT NULL,
+  PRIMARY KEY (gp_album_key, immich_asset_id)
+);
+-- Overflow albums ("Title (2)") the router created for a full owned target.
+CREATE TABLE IF NOT EXISTS album_overflow (
+  target_key   TEXT NOT NULL,
+  position     INTEGER NOT NULL,
+  gp_album_key TEXT NOT NULL,
+  item_count   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (target_key, position)
+);
 CREATE TABLE IF NOT EXISTS cursor (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS event (

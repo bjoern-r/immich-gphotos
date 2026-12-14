@@ -23,7 +23,7 @@ import requests.exceptions
 from gpmc.exceptions import UploadRejectedError
 
 from immich_gphotos.config import Quality
-from immich_gphotos.gphotos.protocol import GPhotosError
+from immich_gphotos.gphotos.protocol import GoogleAlbum, GPhotosError
 from immich_gphotos.models import ErrorClass
 
 ALBUM_BATCH = 500
@@ -88,6 +88,14 @@ def missing_auth_field(exc: BaseException) -> str | None:
     return None
 
 
+class _AlbumAccessError(Exception):
+    """An album add refused for access reasons (HTTP 403/404), see `add_to_album`."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(f"HTTP {status}: {detail}")
+        self.status = status
+
+
 def classify_gpmc_error(exc: BaseException) -> ErrorClass:
     """Map a gpmc/requests failure onto our taxonomy.
 
@@ -109,6 +117,8 @@ def classify_gpmc_error(exc: BaseException) -> ErrorClass:
     """
     if isinstance(exc, UploadRejectedError):
         return ErrorClass.UNSUPPORTED_MEDIA
+    if isinstance(exc, _AlbumAccessError):
+        return ErrorClass.NO_PERMISSION if exc.status == 403 else ErrorClass.ALBUM_NOT_FOUND
     if isinstance(
         exc,
         ConnectionError | TimeoutError | requests.exceptions.ConnectionError | requests.exceptions.Timeout,
@@ -126,6 +136,61 @@ def classify_gpmc_error(exc: BaseException) -> ErrorClass:
     if any(m in text for m in _TRANSIENT_MARKERS):
         return ErrorClass.TRANSIENT
     return ErrorClass.UNKNOWN
+
+
+def _dict_items(response: object, key: str) -> list[dict]:
+    root = response.get("1", {}) if isinstance(response, dict) else {}
+    items = root.get(key, []) if isinstance(root, dict) else []
+    return [items] if isinstance(items, dict) else [i for i in items if isinstance(i, dict)]
+
+
+def parse_albums(responses: Sequence[dict]) -> list[GoogleAlbum]:
+    """Albums out of library-sync pages (field "3"), de-duplicated by media key.
+
+    gpmc's own collection parser is commented out, so the layout comes from the
+    Phase 0 spike on a real account: `d["1"]` is the album media key (the one
+    `add_media_to_album` accepts), `d["2"]["5"]` the title, `d["2"]["7"]` the item
+    count, `d["2"]["13"]` the share info (present on any shared album) and
+    `d["2"]["20"]` a marker present only on albums someone else owns that this
+    account joined. Joined albums that exist only as share links ("envelopes",
+    field "12") are not addressable and are not listed.
+    """
+    seen: dict[str, GoogleAlbum] = {}
+    for response in responses:
+        for d in _dict_items(response, "3"):
+            key = d.get("1")
+            meta = d.get("2")
+            if not isinstance(key, str) or not key or not isinstance(meta, dict):
+                continue
+            title = meta.get("5")
+            count = meta.get("7")
+            joined = "20" in meta
+            seen[key] = GoogleAlbum(
+                media_key=key,
+                title=title if isinstance(title, str) else "",
+                item_count=count if isinstance(count, int) and not isinstance(count, bool) else 0,
+                owned=not joined,
+                shared=joined or bool(meta.get("13")),
+            )
+    return list(seen.values())
+
+
+def _add_batch(client, album_id: str, batch: Sequence[str]) -> None:  # noqa: ANN001
+    """One `add_media_to_album`, turning 403/404 into `_AlbumAccessError`.
+
+    A 403 here is almost certainly a missing contributor right on a shared
+    album (unverified against the real API), and its text ("Forbidden") would
+    otherwise be classified AUTH_INVALID, halting every upload for one bad
+    album. 404 is what Google returns for an unknown album key (verified).
+    """
+    try:
+        client.api.add_media_to_album(album_id, list(batch))
+    except requests.exceptions.HTTPError as exc:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+        if status in (403, 404):
+            raise _AlbumAccessError(status, (getattr(response, "text", "") or str(exc))[:200]) from exc
+        raise
 
 
 class GpmcClient:
@@ -247,10 +312,23 @@ class GpmcClient:
         keys = list(media_keys)
         for start in range(0, len(keys), ALBUM_BATCH):
             batch = keys[start : start + ALBUM_BATCH]
-            self._guard(
-                "album update",
-                lambda client, batch=batch: client.api.add_media_to_album(album_id, batch),
-            )
+            self._guard("album update", lambda client, batch=batch: _add_batch(client, album_id, batch))
+
+    def list_albums(self) -> list[GoogleAlbum]:
+        """Walk the library sync and collect its albums. Slow on a big library,
+        so callers cache the result (`store.routing`) rather than call it per tick."""
+
+        def walk(client) -> list[GoogleAlbum]:  # noqa: ANN001
+            pages = [client.api.get_library_state("")]
+            while True:
+                root = pages[-1].get("1", {}) if isinstance(pages[-1], dict) else {}
+                resume = root.get("1") if isinstance(root, dict) else None
+                if not resume:
+                    break
+                pages.append(client.api.get_library_page_init(str(resume)))
+            return parse_albums(pages)
+
+        return self._guard("album listing", walk)
 
     def trash(self, checksums: Sequence[str]) -> None:
         keys = list(checksums)

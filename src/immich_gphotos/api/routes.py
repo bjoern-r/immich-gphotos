@@ -1,10 +1,12 @@
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
+from immich_gphotos.accounts.build import album_rules_to_json, validated_album_rules
 from immich_gphotos.composition import rebuild_runtime
 from immich_gphotos.config import (
     MAX_WORKER_THREADS,
@@ -13,12 +15,15 @@ from immich_gphotos.config import (
     Filters,
     Quality,
 )
+from immich_gphotos.gphotos.fake import FakeGooglePhotosClient
+from immich_gphotos.gphotos.protocol import GPhotosError
 from immich_gphotos.immich.fake import FakeImmichClient
 from immich_gphotos.immich.protocol import ImmichAuthError, ImmichError
 from immich_gphotos.models import NOT_SELECTED_REASON, TAG_EXCLUDED_REASON
 from immich_gphotos.services import Services
 from immich_gphotos.storage_keys import GLOBAL_SETTING_KEYS, GOOGLE_AUTH_KEY
 from immich_gphotos.storage_keys import SETTINGS_KEY as SETTING_KEY
+from immich_gphotos.sync.album_rules import DEFAULT_RULE_ID, RuleStatus, status_key
 from immich_gphotos.sync.backfill import BACKFILL_CURSOR
 from immich_gphotos.sync.throttle import transfer_allowed
 from immich_gphotos.sync.workflows import WORKFLOW_FILTERED_KEY, sync_workflows_safely
@@ -85,6 +90,29 @@ def filters_to_lists(filters: Filters) -> dict[str, list[str]]:
     }
 
 
+class AlbumRulePatch(BaseModel):
+    id: str = ""
+    name: str = ""
+    enabled: bool = True
+    immich_album_ids: list[str] = Field(default_factory=list)
+    tag_ids: list[str] = Field(default_factory=list)
+    combine: Literal["any", "all"] = "any"
+    target: str
+
+    @field_validator("immich_album_ids", "tag_ids")
+    @classmethod
+    def _clean(cls, ids: list[str]) -> list[str]:
+        return sorted({i for i in ids if i})
+
+
+class AlbumRulesPatch(BaseModel):
+    """The whole album-routing configuration, sent whole (a PUT replaces it)."""
+
+    mirror_immich_albums: bool = False
+    default_target: str | None = None
+    rules: list[AlbumRulePatch] = Field(default_factory=list)
+
+
 class SettingsPatch(BaseModel):
     quality: Quality | None = None
     albums_enabled: bool | None = None
@@ -93,6 +121,7 @@ class SettingsPatch(BaseModel):
     worker_threads: int | None = Field(default=None, ge=MIN_WORKER_THREADS, le=MAX_WORKER_THREADS)
     bandwidth_bytes_per_second: int | None = Field(default=None, ge=MIN_BANDWIDTH_BYTES_PER_SECOND)
     filters: FiltersPatch | None = None
+    album_rules: AlbumRulesPatch | None = None
 
 
 def resolve_settings_updates(patch: SettingsPatch, *, exclude: set[str]) -> dict[str, Any]:
@@ -173,6 +202,20 @@ def status_snapshot(services: Services) -> dict[str, Any]:
         "events": services.events.recent(8),
         "skipped_by_selection": _skipped_by_selection(services),
         "selection": filters_to_lists(services.settings.filters),
+        "albums": _albums_summary(services),
+    }
+
+
+def _albums_summary(services: Services) -> dict[str, Any]:
+    """Cheap (no Immich or Google call) summary for the dashboard's Albums line."""
+    rules = services.settings.album_rules
+    ids = [r.id for r in rules.rules if r.enabled] + ([DEFAULT_RULE_ID] if rules.default_target else [])
+    failing = sum(1 for rid in ids if RuleStatus.from_json(services.cursors.get(status_key(rid))).last_error)
+    return {
+        "mirror": rules.mirror_immich_albums,
+        "rules": sum(1 for r in rules.rules if r.enabled),
+        "default": bool(rules.default_target),
+        "errors": failing,
     }
 
 
@@ -221,6 +264,7 @@ def _settings_view(services: Services) -> dict:
         "worker_threads": services.settings.worker_threads,
         "bandwidth_bytes_per_second": services.settings.bandwidth_bytes_per_second,
         "filters": filters_to_lists(services.settings.filters),
+        "album_rules": album_rules_to_json(services.settings.album_rules),
         "workflow_registered": bool(services.workflow_ids),
         "workflow_filtered": bool(services.settings_repo.get(WORKFLOW_FILTERED_KEY)),
     }
@@ -243,6 +287,57 @@ def get_settings(request: Request) -> dict:
     it is simply assembled from two rows instead of one now.
     """
     return _settings_view(request.state.services)
+
+
+def _normalized_album_updates(updates: dict[str, Any], services: Services) -> dict[str, Any]:
+    """Validate `album_rules` and fold the legacy `albums_enabled` flag into it.
+
+    `albums_enabled` is no longer written: it now means "the mirror rule is
+    on", so a client still sending it (the wizard) edits that one switch.
+    Raises `HTTPException(422)` for a rule that has no source, a target Google
+    does not list for this account, or tags without `tag.read`.
+    """
+    if "albums_enabled" not in updates and "album_rules" not in updates:
+        return updates
+    updates = dict(updates)
+    legacy = updates.pop("albums_enabled", None)
+    if "album_rules" in updates:
+        raw = dict(updates["album_rules"])
+    else:
+        raw = album_rules_to_json(services.settings.album_rules)
+        if legacy is not None:
+            raw["mirror_immich_albums"] = legacy
+    if "album_rules" in updates:
+        raw["rules"] = [{**r, "id": r.get("id") or uuid4().hex[:12]} for r in raw.get("rules", [])]
+        _check_album_rules(raw, services)
+    updates["album_rules"] = raw
+    return updates
+
+
+def _check_album_rules(raw: dict[str, Any], services: Services) -> None:
+    problems: list[str] = []
+    known = {a.media_key for a in services.routing.albums()} if services.routing else set()
+    targets = [r["target"] for r in raw["rules"]]
+    if raw.get("default_target"):
+        targets.append(raw["default_target"])
+    for target in targets:
+        if target not in known:
+            problems.append("a target album is not in this account's Google album list (refresh the list)")
+            break
+    for r in raw["rules"]:
+        if not (r["immich_album_ids"] or r["tag_ids"]):
+            problems.append(f"rule '{r['name'] or r['id']}' needs at least one Immich album or tag")
+    if any(r["tag_ids"] and not r["immich_album_ids"] for r in raw["rules"]):
+        immich = _real_immich(services)
+        if immich is not None:
+            try:
+                granted = immich.key_permissions()
+            except ImmichError:
+                granted = set()
+            if "tag.read" not in granted and "all" not in granted:
+                problems.append("tag-only rules need the tag.read permission on the Immich API key")
+    if problems:
+        raise HTTPException(status_code=422, detail="; ".join(dict.fromkeys(problems)))
 
 
 def apply_settings_updates(updates: dict[str, Any], *, services: Services, registry: Any) -> None:
@@ -274,6 +369,7 @@ def apply_settings_updates(updates: dict[str, Any], *, services: Services, regis
     shared by every account, so they belong in the control database and must
     reach every account's runtime, not just this request's.
     """
+    updates = _normalized_album_updates(updates, services)
     account_updates = {k: v for k, v in updates.items() if k not in GLOBAL_SETTING_KEYS}
     global_updates = {k: v for k, v in updates.items() if k in GLOBAL_SETTING_KEYS}
 
@@ -288,6 +384,12 @@ def apply_settings_updates(updates: dict[str, Any], *, services: Services, regis
     filters_changed = False
     live_account = dict(account_updates)
     live_all = dict(updates)
+    if "album_rules" in account_updates:
+        # Stored as JSON-shaped dicts; the live Settings carries the dataclass.
+        # `albums_enabled` follows the mirror rule so the two never disagree.
+        rules = validated_album_rules(account_updates["album_rules"])
+        live_account["album_rules"] = live_all["album_rules"] = rules
+        live_account["albums_enabled"] = live_all["albums_enabled"] = rules.mirror_immich_albums
     if "filters" in account_updates:
         new_filters = filters_from_lists(services.settings.filters, account_updates["filters"])
         filters_changed = new_filters != services.settings.filters
@@ -510,3 +612,60 @@ def immich_tags(request: Request):
     except ImmichError as exc:
         return _immich_unavailable(f"Could not read tags from Immich: {exc}")
     return sorted(({"id": t.id, "value": t.value} for t in tags), key=lambda t: t["value"].lower())
+
+
+@router.get("/google/albums")
+def google_albums(request: Request, refresh: int = 0):
+    """Google albums for the target picker, from the cache. `refresh=1` re-walks
+    the library on this request thread; 409 when no real Google client exists yet."""
+    services: Services = request.state.services
+    if services.routing is None:
+        return JSONResponse(status_code=409, content={"detail": "Album routing is not available."})
+    if refresh:
+        if services.gphotos is None or isinstance(services.gphotos, FakeGooglePhotosClient):
+            return JSONResponse(
+                status_code=409, content={"detail": "Google Photos is not connected for this account yet."}
+            )
+        try:
+            services.routing.replace_albums(services.gphotos.list_albums(), services.clock.now())
+        except GPhotosError as exc:
+            return JSONResponse(status_code=409, content={"detail": f"Could not list Google albums: {exc}"})
+    return {
+        "refreshed_at": services.routing.albums_refreshed_at(),
+        "albums": [
+            {
+                "media_key": a.media_key,
+                "title": a.title,
+                "item_count": a.item_count,
+                "owned": a.owned,
+                "shared": a.shared,
+            }
+            for a in services.routing.albums()
+        ],
+    }
+
+
+@router.get("/album-rules/status")
+def album_rules_status(request: Request) -> dict:
+    """Per-rule status (last run, added, error, full) and how many synced assets still need filing."""
+    services: Services = request.state.services
+    loops = getattr(services.loops_handle, "current", None)
+    router_ = getattr(loops, "_album_router", None)
+    if router_ is None:
+        return {"rules": {}}
+    try:
+        pending: dict[str, int] | None = router_.pending()
+    except Exception:  # noqa: BLE001 - Immich unreachable: show status without counts
+        pending = None
+    ids = [r.id for r in services.settings.album_rules.rules] + [DEFAULT_RULE_ID]
+    out = {}
+    for rule_id in ids:
+        st = router_.status(rule_id)
+        out[rule_id] = {
+            "last_run": st.last_run,
+            "added_total": st.added_total,
+            "last_error": st.last_error,
+            "album_full": st.album_full,
+            "pending": None if pending is None else pending.get(rule_id),
+        }
+    return {"rules": out}

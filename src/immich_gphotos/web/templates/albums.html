@@ -1,0 +1,315 @@
+{% extends "base.html" %}
+{% set nav_active = "albums" %}
+{% block page_title %}Albums &middot; immich-gphotos{% endblock %}
+{% block content %}
+<h1>Albums</h1>
+<p class="field__hint">Choose which Google Photos albums your synced photos are filed into{% if current_account %}
+  for <strong>{{ current_account.label }}</strong>{% endif %}. A photo goes into <em>every</em> album whose
+  rule matches; the default album only receives photos no rule matched. Photos are never removed from a
+  Google album, and rules also apply to photos that are already synced.</p>
+
+<form id="albums-form" class="stagger">
+  <fieldset class="panel" style="margin-bottom: var(--space-5);">
+    <legend>Targets</legend>
+    <div class="field">
+      <label class="switch-row">
+        <input type="checkbox" name="mirror_immich_albums" class="switch">
+        <span class="field__label">Mirror every Immich album</span>
+      </label>
+      <p class="field__hint">Recreates each Immich album as a Google album owned by this account.</p>
+    </div>
+    <div class="field">
+      <label class="field__label" for="default-target">Default album</label>
+      <select id="default-target" name="default_target" class="input" data-role="google-target"></select>
+      <p class="field__hint">Used only for synced photos that no rule below matched.</p>
+    </div>
+    <div class="field">
+      <button type="button" class="btn btn--ghost btn--sm" id="refresh-google">Refresh from Google</button>
+      <span class="field__hint" id="google-note"></span>
+    </div>
+  </fieldset>
+
+  <fieldset class="panel" style="margin-bottom: var(--space-5);">
+    <legend>Rules</legend>
+    <div id="rules"></div>
+    <button type="button" class="btn btn--ghost btn--sm" id="add-rule">Add rule</button>
+  </fieldset>
+
+  <p class="field__error" id="form-error" hidden></p>
+  <button type="submit" id="albums-submit" class="btn btn--primary">Save</button>
+</form>
+
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+  const form = document.getElementById("albums-form");
+  const rulesEl = document.getElementById("rules");
+  const formError = document.getElementById("form-error");
+  const note = document.getElementById("google-note");
+  const submit = document.getElementById("albums-submit");
+
+  let googleAlbums = [];
+  let immichAlbums = null;   // null = unavailable
+  let immichTags = null;
+  let rules = [];
+  let status = {};
+  let savedIds = new Set();
+  let savedDefault = null;
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // All text comes from Google/Immich: set via textContent only.
+  function fillTargetSelect(select, value) {
+    select.textContent = "";
+    select.appendChild(new Option("None", ""));
+    const known = new Set(googleAlbums.map((a) => a.media_key));
+    [["Owned by this account", true], ["Shared with you", false]].forEach(([title, owned]) => {
+      const items = googleAlbums.filter((a) => a.owned === owned);
+      if (!items.length) return;
+      const group = document.createElement("optgroup");
+      group.label = title;
+      items.forEach((a) => {
+        const opt = new Option(a.title + " (" + a.item_count + ")", a.media_key);
+        group.appendChild(opt);
+      });
+      select.appendChild(group);
+    });
+    if (value && !known.has(value)) {
+      select.appendChild(new Option("missing in Google (" + value.slice(0, 8) + "…)", value));
+    }
+    select.value = value || "";
+  }
+
+  function checklist(items, picked, label, onChange) {
+    const wrap = el("div", "field");
+    wrap.appendChild(el("span", "field__label", label));
+    const search = el("input", "input");
+    search.type = "search";
+    search.placeholder = "Search";
+    search.setAttribute("aria-label", "Search " + label.toLowerCase());
+    const list = el("div", "checklist");
+    list.setAttribute("role", "group");
+    list.setAttribute("aria-label", label);
+    function draw() {
+      list.textContent = "";
+      if (items === null) {
+        list.appendChild(el("p", "checklist__empty field__hint", "Unavailable (could not load from Immich)."));
+        return;
+      }
+      const term = search.value.trim().toLowerCase();
+      const known = new Set(items.map((i) => i.id));
+      const rows = items.filter((i) => !term || i.label.toLowerCase().includes(term));
+      const ghosts = [...picked].filter((id) => !known.has(id))
+        .map((id) => ({ id, label: id, meta: "missing in Immich", missing: true }));
+      rows.concat(ghosts).forEach((item) => {
+        const row = el("label", "checklist__item");
+        const box = el("input");
+        box.type = "checkbox";
+        box.checked = picked.has(item.id);
+        box.addEventListener("change", () => {
+          if (box.checked) picked.add(item.id); else picked.delete(item.id);
+          onChange();
+        });
+        row.appendChild(box);
+        row.appendChild(el("span", "", item.label));
+        if (item.meta) row.appendChild(el("span", "checklist__meta" + (item.missing ? " checklist__missing" : ""), item.meta));
+        list.appendChild(row);
+      });
+      if (!list.children.length) list.appendChild(el("p", "checklist__empty field__hint", "Nothing matches."));
+    }
+    search.addEventListener("input", draw);
+    draw();
+    wrap.appendChild(search);
+    wrap.appendChild(list);
+    return wrap;
+  }
+
+  function statusLine(rule) {
+    const st = status[rule.id];
+    if (!st || !savedIds.has(rule.id)) return "Not saved yet.";
+    if (st.last_error === "no_permission") return "No permission to add to this album.";
+    if (st.last_error === "album_not_found") return "This album is no longer available to this account.";
+    if (st.last_error) return "Last run failed; it will be retried.";
+    if (st.album_full) return "Album full: no more photos can be added to it.";
+    const pending = st.pending === null || st.pending === undefined ? "" : " · " + st.pending + " pending";
+    return st.added_total + " added" + pending;
+  }
+
+  function renderRules() {
+    rulesEl.textContent = "";
+    if (!rules.length) rulesEl.appendChild(el("p", "field__hint", "No rules yet."));
+    rules.forEach((rule, index) => {
+      const card = el("fieldset", "panel");
+      card.style.marginBottom = "var(--space-4)";
+      const head = el("div", "field");
+      const name = el("input", "input");
+      name.value = rule.name;
+      name.placeholder = "Rule name";
+      name.setAttribute("aria-label", "Rule name");
+      name.addEventListener("input", () => { rule.name = name.value; });
+      const enabled = el("input", "switch");
+      enabled.type = "checkbox";
+      enabled.checked = rule.enabled;
+      enabled.setAttribute("aria-label", "Rule enabled");
+      enabled.addEventListener("change", () => { rule.enabled = enabled.checked; });
+      head.appendChild(name);
+      head.appendChild(enabled);
+      card.appendChild(head);
+
+      const albumSet = new Set(rule.immich_album_ids);
+      const tagSet = new Set(rule.tag_ids);
+      const combine = el("div", "field");
+      const combineSelect = el("select", "input");
+      combineSelect.setAttribute("aria-label", "Combine albums and tags");
+      combineSelect.appendChild(new Option("Match the albums OR the tags", "any"));
+      combineSelect.appendChild(new Option("Match the albums AND the tags", "all"));
+      combineSelect.value = rule.combine;
+      combineSelect.addEventListener("change", () => { rule.combine = combineSelect.value; });
+      combine.appendChild(combineSelect);
+      const sync = () => {
+        rule.immich_album_ids = [...albumSet];
+        rule.tag_ids = [...tagSet];
+        combine.hidden = !(albumSet.size && tagSet.size);
+      };
+      card.appendChild(checklist(immichAlbums && immichAlbums.map((a) => ({ id: a.id, label: a.name, meta: a.asset_count + " assets" })), albumSet, "Immich albums", sync));
+      card.appendChild(checklist(immichTags && immichTags.map((t) => ({ id: t.id, label: t.value, meta: "" })), tagSet, "Tags", sync));
+      card.appendChild(combine);
+      sync();
+
+      const target = el("div", "field");
+      target.appendChild(el("span", "field__label", "Google album"));
+      const select = el("select", "input");
+      select.setAttribute("aria-label", "Google album");
+      fillTargetSelect(select, rule.target);
+      select.addEventListener("change", () => { rule.target = select.value; });
+      target.appendChild(select);
+      card.appendChild(target);
+
+      card.appendChild(el("p", "field__hint", statusLine(rule)));
+
+      const actions = el("div", "field");
+      const dup = el("button", "btn btn--ghost btn--sm", "Duplicate");
+      dup.type = "button";
+      dup.addEventListener("click", () => {
+        rules.splice(index + 1, 0, { ...rule, id: "", name: rule.name + " (copy)" });
+        renderRules();
+      });
+      const del = el("button", "btn btn--danger btn--sm", "Delete");
+      del.type = "button";
+      del.addEventListener("click", () => { rules.splice(index, 1); renderRules(); });
+      actions.appendChild(dup);
+      actions.appendChild(del);
+      card.appendChild(actions);
+      rulesEl.appendChild(card);
+    });
+  }
+
+  function renderGoogle(refreshedAt) {
+    fillTargetSelect(form.default_target, form.default_target.value || savedDefault || "");
+    note.textContent = googleAlbums.length
+      ? googleAlbums.length + " albums" + (refreshedAt ? ", listed " + refreshedAt.replace("T", " ").slice(0, 16) : "")
+      : "No Google albums known yet. Use Refresh from Google.";
+    renderRules();
+  }
+
+  async function fetchJson(path) {
+    try {
+      const r = await fetch(path);
+      const data = await r.json().catch(() => ({}));
+      return { ok: r.ok, data };
+    } catch (err) {
+      return { ok: false, data: {} };
+    }
+  }
+
+  async function refreshGoogle(refresh) {
+    const r = await fetchJson("/api/google/albums" + (refresh ? "?refresh=1" : ""));
+    if (r.ok) {
+      googleAlbums = r.data.albums;
+      renderGoogle(r.data.refreshed_at);
+    } else {
+      note.textContent = (r.data && r.data.detail) || "Could not load Google albums.";
+    }
+  }
+
+  async function load() {
+    const s = await fetchJson("/api/settings");
+    if (!s.ok) {
+      formError.textContent = "Could not load settings. Reload this page to try again.";
+      formError.hidden = false;
+      submit.disabled = true;
+      return;
+    }
+    const cfg = s.data.album_rules;
+    form.mirror_immich_albums.checked = cfg.mirror_immich_albums;
+    savedDefault = cfg.default_target;
+    rules = cfg.rules.map((r) => ({ ...r }));
+    savedIds = new Set(rules.map((r) => r.id));
+    renderGoogle(null);
+    const [g, a, t, st] = await Promise.all([
+      fetchJson("/api/google/albums"), fetchJson("/api/immich/albums"),
+      fetchJson("/api/immich/tags"), fetchJson("/api/album-rules/status"),
+    ]);
+    if (g.ok) googleAlbums = g.data.albums;
+    immichAlbums = a.ok ? a.data : null;
+    immichTags = t.ok ? t.data : null;
+    status = st.ok ? st.data.rules : {};
+    renderGoogle(g.ok ? g.data.refreshed_at : null);
+  }
+
+  document.getElementById("add-rule").addEventListener("click", () => {
+    rules.push({ id: "", name: "", enabled: true, immich_album_ids: [], tag_ids: [], combine: "any", target: "" });
+    renderRules();
+  });
+  document.getElementById("refresh-google").addEventListener("click", () => refreshGoogle(true));
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    formError.hidden = true;
+    const bad = rules.find((r) => !(r.immich_album_ids.length || r.tag_ids.length) || !r.target);
+    if (bad) {
+      formError.textContent = "Every rule needs at least one Immich album or tag, and a Google album.";
+      formError.hidden = false;
+      return;
+    }
+    const newDefault = form.default_target.value || null;
+    const adding = rules.some((r) => r.enabled && !savedIds.has(r.id)) || (newDefault && newDefault !== savedDefault);
+    if (adding && !window.confirm(
+      "New rules and a new default album also apply to photos that are already synced: " +
+      "matching photos will be added to those Google albums. Nothing is ever removed. Continue?")) {
+      return;
+    }
+    submit.disabled = true;
+    try {
+      const response = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ album_rules: {
+          mirror_immich_albums: form.mirror_immich_albums.checked,
+          default_target: newDefault,
+          rules,
+        } }),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        const message = (data && typeof data.detail === "string" && data.detail) || "Saving the album rules failed.";
+        formError.textContent = message;
+        formError.hidden = false;
+        igp.toast(message, { tone: "danger" });
+        return;
+      }
+      igp.toast("Album rules saved.");
+      await load();
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  load();
+});
+</script>
+{% endblock %}
